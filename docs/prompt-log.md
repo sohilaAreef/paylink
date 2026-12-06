@@ -1,0 +1,7 @@
+# Prompt Log
+
+| Date | Author | Stage | Tool and model | Prompt | Summary of answer | Verdict |
+|------|--------|-------|----------------|--------|-------------------|---------|
+| 2026-12-06 | Sohila | DevOps | Claude | "Role: DevOps engineer. Context: PayLink backend, FastAPI, PostgreSQL. Task: give me a Dockerfile, docker-compose with app and db, and a GitHub Actions workflow that builds, lints and tests. Output: file contents with an explanation of each line." | Gave a Dockerfile, a compose file with a db healthcheck and depends_on, and a CI workflow. | Accepted with fixes: the content was correct, but I had to rename DockerFile to Dockerfile and fill the empty files before `docker compose up --build` worked (GET /health returned 200). |
+| 2026-12-06 | Sohila | DevOps | Claude | "Give me the commands to create the virtual environment and run the tests." | Gave Linux commands (`source .venv/bin/activate`, `type nul`) and said the install succeeded when pip had printed no install lines. | Fixed: I am on Windows PowerShell, so `source` failed. The install had not actually happened because the requirements files were empty. I re-asked stating "Windows PowerShell, Python 3.14" and got `.venv\Scripts\Activate.ps1`. |
+| 2026-12-06 | Sohila | Testing | Claude | "Run uvicorn, pytest and ruff for the project." | Gave direct commands like `uvicorn app.main:app`. | Fixed: Windows Application Control blocked `uvicorn.exe`. I re-asked mentioning the policy and used `python -m uvicorn`, `python -m pytest` and `python -m ruff` instead. |
