@@ -1,0 +1,237 @@
+@startuml domain-class
+title PayLink - Domain Class Diagram
+skinparam classAttributeIconSize 0
+hide empty members
+
+package "Accounts and Wallet" {
+  abstract class User {
+    #id: UUID
+    #name: String
+    #phone: String
+  }
+  class Customer {
+    -verificationLevel: VerificationLevel
+    -blockedUntil: DateTime [0..1]
+    +isBlocked(): boolean
+    +upgradeToVerified()
+  }
+  class Agent {
+    -terminalId: String
+  }
+  class Admin
+  class SupportEmployee {
+    +blockAccount(c: Customer, reason: String)
+    +unblockAccount(c: Customer)
+  }
+  enum VerificationLevel {
+    BASIC
+    VERIFIED
+  }
+  class Wallet {
+    -id: UUID
+    -currency: String = "EGP"
+    +getAvailableBalance(): Decimal
+    +getHeldBalance(): Decimal
+    +topUp(amount: Decimal)
+    +hold(amount: Decimal, p: Payment): Hold
+    +capture(h: Hold)
+    +release(h: Hold)
+  }
+  class LedgerEntry {
+    -id: UUID
+    -type: EntryType
+    -bucket: BalanceBucket
+    -amount: Decimal
+    -createdAt: DateTime
+  }
+  enum EntryType {
+    TOP_UP
+    HOLD
+    CAPTURE
+    RELEASE
+    FEE_INCOME
+    COMMISSION
+    REFUND
+  }
+  enum BalanceBucket {
+    AVAILABLE
+    HELD
+  }
+  class Hold {
+    -id: UUID
+    -amount: Decimal
+    -status: HoldStatus
+  }
+  enum HoldStatus {
+    ACTIVE
+    CAPTURED
+    RELEASED
+  }
+}
+
+package "Biller Catalog" {
+  class Biller {
+    -id: UUID
+    -code: String
+    -name: String
+    -protocol: Protocol
+    -active: boolean
+  }
+  enum Protocol {
+    REST_JSON
+    SOAP_XML
+    ASYNC_REST
+    BATCH_CSV
+  }
+  class BillerService {
+    -id: UUID
+    -name: String
+    -minAmount: Decimal
+    -maxAmount: Decimal
+    -active: boolean
+  }
+  class InputField {
+    -name: String
+    -pattern: String
+    -required: boolean
+  }
+}
+
+package "Fees and Commissions" {
+  abstract class FeeRule {
+    +calculate(amount: Decimal): Decimal
+  }
+  class FixedFee {
+    -fee: Decimal
+  }
+  class PercentageFee {
+    -rate: Decimal
+    -minFee: Decimal
+  }
+  class TieredFee {
+    -threshold: Decimal
+    -lowFee: Decimal
+    -highFee: Decimal
+  }
+  class Promotion {
+    -startDate: Date
+    -endDate: Date
+    +isActive(d: Date): boolean
+  }
+  class Commission {
+    -amount: Decimal
+    -rate: Decimal = 0.40
+  }
+}
+
+package "Payment Processing" {
+  class Payment {
+    -id: UUID
+    -reference: String
+    -idempotencyKey: String
+    -customerRef: String
+    -amount: Decimal
+    -fee: Decimal
+    -total: Decimal
+    -status: PaymentStatus
+    -createdAt: DateTime
+    +markFundsHeld()
+    +reject(reason: String)
+    +markSentToBiller()
+    +complete()
+    +fail(reason: String)
+    +markUnknown()
+    +refund()
+  }
+  enum PaymentStatus {
+    Initiated
+    FundsHeld
+    SentToBiller
+    Completed
+    Rejected
+    Failed
+    Unknown
+    Refunded
+  }
+  class PaymentStatusChange {
+    -from: PaymentStatus
+    -to: PaymentStatus
+    -reason: String
+    -changedAt: DateTime
+  }
+}
+
+package "Notifications" {
+  class Notification {
+    -channel: Channel
+    -template: String
+    -status: DeliveryStatus
+    -attempts: int
+    +markSent()
+    +recordFailure()
+  }
+  enum Channel {
+    SMS
+    EMAIL
+    PUSH
+  }
+  enum DeliveryStatus {
+    PENDING
+    SENT
+    UNDELIVERED
+  }
+}
+
+package "Reconciliation and Audit" {
+  class SettlementFile {
+    -settlementDate: Date
+  }
+  class SettlementLine {
+    -billerReference: String
+    -amount: Decimal
+  }
+  class Discrepancy {
+    -type: String
+    -details: String
+    -resolved: boolean
+  }
+  class AuditRecord {
+    -action: String
+    -reason: String
+    -at: DateTime
+  }
+}
+
+User <|-- Customer
+User <|-- Agent
+User <|-- Admin
+User <|-- SupportEmployee
+
+User "1" *-- "0..1" Wallet : owns
+Wallet "1" *-- "0..*" LedgerEntry
+Wallet "1" *-- "0..*" Hold
+
+Biller "1" *-- "1..*" BillerService
+BillerService "1" *-- "1..*" InputField
+BillerService "0..*" --> "1" FeeRule : priced by
+FeeRule <|-- FixedFee
+FeeRule <|-- PercentageFee
+FeeRule <|-- TieredFee
+Promotion "0..*" --> "1" Biller : waives fee for
+
+Customer "1" -- "0..*" Payment : makes
+Agent "0..1" -- "0..*" Payment : processes
+Payment "0..*" --> "1" BillerService : pays for
+Payment "1" -- "0..1" Hold : reserves
+Payment "1" *-- "1..*" PaymentStatusChange : history
+Payment "1" -- "0..1" Commission
+Commission "0..*" --> "1" Agent : earned by
+LedgerEntry "0..*" --> "0..1" Payment : caused by
+Payment "1" -- "0..*" Notification
+
+Biller "1" -- "0..*" SettlementFile : sends
+SettlementFile "1" *-- "0..*" SettlementLine
+SettlementFile "1" *-- "0..*" Discrepancy
+Discrepancy "0..*" --> "0..1" Payment : about
+AuditRecord "0..*" --> "0..1" User : actor
+@enduml

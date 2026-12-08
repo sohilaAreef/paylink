@@ -1,0 +1,94 @@
+@startuml seq-pay-bill
+title Sequence - Pay a bill (ElectroCo example)
+autonumber
+actor Customer
+participant "PaymentController" as API
+participant "PaymentService" as PS
+participant "FeeService" as Fee
+participant "FraudCheckChain" as Fraud
+participant "Payment" as P
+participant "Wallet" as W
+participant "BillerAdapterFactory" as Factory
+participant "ElectroCoAdapter" as Adapter
+participant "ElectroCo\n(mock)" as Biller
+database "DB" as DB
+queue "EventBus" as Bus
+participant "NotificationService" as NS
+
+== Bill inquiry (FR-8) ==
+Customer -> API : GET /billers/{id}/inquiry?meter=123
+API -> PS : inquire(serviceId, meterNumber)
+PS -> Factory : getAdapter(ELECTROCO)
+Factory --> PS : adapter
+PS -> Adapter : inquire(meterNumber)
+Adapter -> Biller : GET /bills/{meter}
+Biller --> Adapter : amountDue = 350.00
+Adapter --> PS : Bill(350.00)
+PS -> Fee : calculate(service, 350.00)
+Fee --> PS : fee = 2.50
+PS --> API : amount 350.00, fee 2.50, total 352.50
+API --> Customer : show total
+
+== Payment (FR-9 to FR-13) ==
+Customer -> API : POST /payments\nIdempotency-Key: K1
+API -> PS : pay(command)
+PS -> DB : findByIdempotencyKey(K1)
+alt key already used (hard case 1)
+  DB --> PS : existing payment
+  PS --> API : original result
+  API --> Customer : same result, no new charge
+else new request
+  PS -> P : create() [Initiated]
+  PS -> Fraud : check(customer, 352.50)
+  alt fraud check fails
+    Fraud --> PS : FAIL(reason)
+    PS -> P : reject(reason) [Rejected]
+    PS --> API : rejected(reason)
+    API --> Customer : clear reason
+  else checks pass
+    Fraud --> PS : OK
+    PS -> W : hold(352.50, payment)
+    note right
+      wallet row locked during hold
+      (hard case 4: never negative)
+    end note
+    alt insufficient funds
+      W --> PS : InsufficientFunds
+      PS -> P : reject(insufficient funds) [Rejected]
+      PS --> API : rejected(insufficient funds)
+      API --> Customer : clear reason
+    else held
+      W -> DB : ledger HOLD entries
+      PS -> P : markFundsHeld() [FundsHeld]
+      PS -> P : markSentToBiller() [SentToBiller]
+      PS -> Adapter : pay(reference, 350.00)
+      Adapter -> Biller : POST /payments (reference)
+      alt biller confirms
+        Biller --> Adapter : PAID
+        Adapter --> PS : CONFIRMED
+        PS -> W : capture(hold)
+        W -> DB : ledger CAPTURE + FEE_INCOME\n(+ COMMISSION if agent)
+        PS -> P : complete() [Completed]
+        PS -> DB : save payment + status history + audit record
+        PS -> Bus : publish PaymentCompleted
+        PS --> API : completed(receipt)
+        API --> Customer : payment completed
+        Bus -> NS : PaymentCompleted
+        NS -> NS : send SMS + push (retry 3x)
+      else biller refuses
+        Biller --> Adapter : error code
+        Adapter --> PS : REFUSED(reason)
+        ref over PS, W, NS : Refund a failed payment
+        PS --> API : failed(reason)
+        API --> Customer : payment failed + reason
+      else no answer within 10 s (hard case 2)
+        Adapter --> PS : TIMEOUT
+        PS -> P : markUnknown() [Unknown]
+        PS -> Bus : schedule re-query (1, 5, 15 min)
+        PS --> API : processing
+        API --> Customer : being processed, money stays held
+      end
+    end
+  end
+end
+@enduml

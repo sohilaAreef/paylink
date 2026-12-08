@@ -1,0 +1,47 @@
+@startuml seq-refund-failed-payment
+title Sequence - Refund a failed payment
+autonumber
+participant "BillerAdapter /\nRetryScheduler /\nReconciliation" as Trigger
+participant "PaymentService" as PS
+participant "Payment" as P
+participant "Wallet" as W
+database "DB" as DB
+participant "AuditLog" as Audit
+queue "EventBus" as Bus
+participant "NotificationService" as NS
+participant "SMS Provider" as SMS
+
+alt from SentToBiller
+  Trigger -> PS : billerRefused(paymentId, errorCode)
+else from Unknown (only when sure the biller has no payment)
+  Trigger -> PS : laterRefused(paymentId) or notInSettlement(paymentId)
+end
+PS -> DB : load payment (locked)
+break payment already Failed or Refunded (duplicate event)
+  PS -> Audit : log ignored duplicate
+end
+PS -> P : fail(reason)
+P --> PS : status = Failed
+PS -> W : release(hold)
+W -> DB : ledger RELEASE entries\n(held -352.50, available +352.50)
+W --> PS : released
+PS -> P : refund()
+P --> PS : status = Refunded
+PS -> DB : save payment + status history
+PS -> Audit : record(actor = system, action = REFUND, why = reason)
+PS -> Bus : publish PaymentRefunded(reason)
+Bus -> NS : PaymentRefunded
+NS -> SMS : send("Payment failed: reason. Money returned.")
+loop up to 3 retries while the provider fails (hard case 5)
+  SMS --> NS : error
+  NS -> SMS : retry
+end
+alt delivered
+  NS -> DB : notification = SENT
+else still failing after 3 retries
+  NS -> DB : notification = UNDELIVERED
+end
+note over PS, NS
+  The refund is complete even if the SMS is never delivered.
+end note
+@enduml

@@ -1,0 +1,82 @@
+@startuml use-case
+title PayLink - Use Case Diagram
+left to right direction
+skinparam packageStyle rectangle
+
+actor Customer
+actor Agent
+actor Admin
+actor "Support Employee" as Support
+actor "Biller System\n(ElectroCo, AquaCo,\nTopUpNet, NetCo)" as Biller <<system>>
+actor "SMS / Push Provider" as Notifier <<system>>
+actor Scheduler <<timer>>
+
+rectangle "PayLink Backend" {
+  usecase "Register" as UC_Register
+  usecase "Log in" as UC_Login
+  usecase "Upgrade to verified" as UC_Verify
+  usecase "View balance & history" as UC_Balance
+  usecase "Top up wallet" as UC_TopUp
+  usecase "Browse billers &\nrequired fields" as UC_Browse
+  usecase "Inquire bill\n(amount, fee, total)" as UC_Inquiry
+  usecase "Pay bill" as UC_Pay
+  usecase "Pay on behalf\nof customer" as UC_AgentPay
+  usecase "Run fraud checks" as UC_Fraud
+  usecase "Calculate fee" as UC_Fee
+  usecase "Apply promotion" as UC_Promo
+  usecase "Credit agent commission" as UC_Commission
+  usecase "Send notification" as UC_Notify
+  usecase "Request refund" as UC_RefundReq
+  usecase "Approve refund" as UC_RefundApprove
+  usecase "Manage billers & services" as UC_Billers
+  usecase "Edit fees & limits" as UC_Config
+  usecase "View daily totals" as UC_Totals
+  usecase "Search payment\nby reference" as UC_Search
+  usecase "Block / unblock account" as UC_Block
+  usecase "Receive biller callback" as UC_Callback
+  usecase "Re-query unknown payments" as UC_Retry
+  usecase "Reconcile settlement file" as UC_Recon
+}
+
+Customer --> UC_Register
+Customer --> UC_Login
+Customer --> UC_Verify
+Customer --> UC_Balance
+Customer --> UC_TopUp
+Customer --> UC_Browse
+Customer --> UC_Inquiry
+Customer --> UC_Pay
+Customer --> UC_RefundReq
+
+Agent --> UC_TopUp
+Agent --> UC_Inquiry
+Agent --> UC_AgentPay
+
+Admin --> UC_Billers
+Admin --> UC_Config
+Admin --> UC_Totals
+
+Support --> UC_Search
+Support --> UC_Block
+Support --> UC_RefundApprove
+Support --> UC_Verify
+
+UC_Pay ..> UC_Login : <<include>>
+UC_Pay ..> UC_Inquiry : <<include>>
+UC_Pay ..> UC_Fraud : <<include>>
+UC_Pay ..> UC_Notify : <<include>>
+UC_Inquiry ..> UC_Fee : <<include>>
+UC_Promo ..> UC_Fee : <<extend>>
+UC_AgentPay ..> UC_Pay : <<include>>
+UC_AgentPay ..> UC_Commission : <<include>>
+UC_RefundApprove ..> UC_Notify : <<include>>
+
+UC_Inquiry --> Biller
+UC_Pay --> Biller
+Biller --> UC_Callback
+Scheduler --> UC_Retry
+Scheduler --> UC_Recon
+UC_Retry --> Biller
+UC_Recon --> Biller
+UC_Notify --> Notifier
+@enduml
