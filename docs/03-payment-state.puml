@@ -1,0 +1,27 @@
+@startuml payment-state
+title Payment life cycle (brief section 2.5)
+hide empty description
+
+[*] --> Initiated
+Initiated --> FundsHeld : checks pass [balance >= total] / hold(total)
+Initiated --> Rejected : fraud check fails or funds insufficient
+FundsHeld --> SentToBiller : request sent to biller
+SentToBiller --> Completed : biller confirms / capture(hold)
+SentToBiller --> Failed : biller refuses
+SentToBiller --> Unknown : no answer [after 10 s]
+Unknown --> Completed : biller later confirms\n(callback, retry or settlement file)
+Unknown --> Failed : biller later refuses\nor reconciliation finds no payment
+Failed --> Refunded : / release(hold)
+
+Unknown : do / re-query after 1, 5, 15 min (max 3)
+Unknown : money stays held
+
+Completed --> [*]
+Rejected --> [*]
+Refunded --> [*]
+
+note right of Unknown
+  Never refunded automatically:
+  there is no Unknown --> Refunded transition.
+end note
+@enduml

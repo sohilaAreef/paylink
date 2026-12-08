@@ -1,0 +1,226 @@
+@startuml er-database
+title PayLink - ER Diagram
+hide circle
+
+entity users {
+  * id : UUID <<PK>>
+  --
+  * name : VARCHAR(100)
+  * phone : VARCHAR(20) <<UNIQUE>>
+  * role : VARCHAR(20)
+  verification_level : VARCHAR(10)
+  terminal_id : VARCHAR(30)
+  blocked_until : TIMESTAMP
+  * created_at : TIMESTAMP
+}
+
+entity wallets {
+  * id : UUID <<PK>>
+  --
+  * owner_id : UUID <<FK>> <<UNIQUE>>
+  * currency : CHAR(3)
+  * version : INT
+}
+
+entity ledger_entries {
+  * id : UUID <<PK>>
+  --
+  * wallet_id : UUID <<FK>>
+  payment_id : UUID <<FK>>
+  * entry_type : VARCHAR(20)
+  * bucket : VARCHAR(10)
+  * amount : DECIMAL(15,2)
+  * created_at : TIMESTAMP
+}
+
+entity holds {
+  * id : UUID <<PK>>
+  --
+  * wallet_id : UUID <<FK>>
+  * payment_id : UUID <<FK>> <<UNIQUE>>
+  * amount : DECIMAL(15,2)
+  * status : VARCHAR(10)
+  * created_at : TIMESTAMP
+  released_at : TIMESTAMP
+}
+
+entity billers {
+  * id : UUID <<PK>>
+  --
+  * code : VARCHAR(20) <<UNIQUE>>
+  * name : VARCHAR(100)
+  * protocol : VARCHAR(20)
+  * active : BOOLEAN
+}
+
+entity biller_services {
+  * id : UUID <<PK>>
+  --
+  * biller_id : UUID <<FK>>
+  * name : VARCHAR(100)
+  * min_amount : DECIMAL(15,2)
+  * max_amount : DECIMAL(15,2)
+  * active : BOOLEAN
+}
+
+entity service_input_fields {
+  * id : UUID <<PK>>
+  --
+  * service_id : UUID <<FK>>
+  * field_name : VARCHAR(50)
+  pattern : VARCHAR(100)
+  * required : BOOLEAN
+}
+
+entity fee_rules {
+  * id : UUID <<PK>>
+  --
+  * service_id : UUID <<FK>> <<UNIQUE>>
+  * fee_type : VARCHAR(20)
+  fixed_fee : DECIMAL(15,2)
+  rate : DECIMAL(5,4)
+  min_fee : DECIMAL(15,2)
+  tier_threshold : DECIMAL(15,2)
+  tier_low_fee : DECIMAL(15,2)
+  tier_high_fee : DECIMAL(15,2)
+}
+
+entity promotions {
+  * id : UUID <<PK>>
+  --
+  * biller_id : UUID <<FK>>
+  * start_date : DATE
+  * end_date : DATE
+}
+
+entity payments {
+  * id : UUID <<PK>>
+  --
+  * reference : VARCHAR(40) <<UNIQUE>>
+  * idempotency_key : VARCHAR(64) <<UNIQUE>>
+  * customer_id : UUID <<FK>>
+  agent_id : UUID <<FK>>
+  * service_id : UUID <<FK>>
+  * customer_ref : VARCHAR(50)
+  * amount : DECIMAL(15,2)
+  * fee : DECIMAL(15,2)
+  * total : DECIMAL(15,2)
+  * status : VARCHAR(20)
+  * created_at : TIMESTAMP
+  * updated_at : TIMESTAMP
+}
+
+entity payment_status_history {
+  * id : UUID <<PK>>
+  --
+  * payment_id : UUID <<FK>>
+  from_status : VARCHAR(20)
+  * to_status : VARCHAR(20)
+  reason : VARCHAR(255)
+  * changed_at : TIMESTAMP
+}
+
+entity biller_callbacks {
+  * id : UUID <<PK>>
+  --
+  * payment_id : UUID <<FK>>
+  * biller_event_id : VARCHAR(64) <<UNIQUE>>
+  * result : VARCHAR(20)
+  * is_duplicate : BOOLEAN
+  * received_at : TIMESTAMP
+}
+
+entity commissions {
+  * id : UUID <<PK>>
+  --
+  * payment_id : UUID <<FK>> <<UNIQUE>>
+  * agent_id : UUID <<FK>>
+  * amount : DECIMAL(15,2)
+  * created_at : TIMESTAMP
+}
+
+entity notifications {
+  * id : UUID <<PK>>
+  --
+  payment_id : UUID <<FK>>
+  * user_id : UUID <<FK>>
+  * channel : VARCHAR(10)
+  * template : VARCHAR(50)
+  * status : VARCHAR(15)
+  * attempts : INT
+  last_attempt_at : TIMESTAMP
+}
+
+entity audit_logs {
+  * id : UUID <<PK>>
+  --
+  actor_id : UUID <<FK>>
+  * action : VARCHAR(50)
+  * entity_type : VARCHAR(30)
+  * entity_id : UUID
+  reason : VARCHAR(255)
+  * created_at : TIMESTAMP
+}
+
+entity settlement_files {
+  * id : UUID <<PK>>
+  --
+  * biller_id : UUID <<FK>>
+  * settlement_date : DATE
+  * received_at : TIMESTAMP
+}
+
+entity settlement_lines {
+  * id : UUID <<PK>>
+  --
+  * file_id : UUID <<FK>>
+  * biller_reference : VARCHAR(40)
+  * amount : DECIMAL(15,2)
+}
+
+entity reconciliation_discrepancies {
+  * id : UUID <<PK>>
+  --
+  * file_id : UUID <<FK>>
+  payment_id : UUID <<FK>>
+  * type : VARCHAR(30)
+  details : VARCHAR(255)
+  * resolved : BOOLEAN
+}
+
+entity system_config {
+  * config_key : VARCHAR(50) <<PK>>
+  --
+  * config_value : VARCHAR(100)
+  updated_by : UUID <<FK>>
+  * updated_at : TIMESTAMP
+}
+
+users ||--o| wallets : owns
+wallets ||--o{ ledger_entries : records
+wallets ||--o{ holds : has
+payments ||--o| holds : reserves
+payments |o--o{ ledger_entries : causes
+
+billers ||--|{ biller_services : offers
+biller_services ||--|{ service_input_fields : requires
+biller_services ||--|| fee_rules : priced by
+billers ||--o{ promotions : has
+
+users ||--o{ payments : "makes (customer)"
+users |o--o{ payments : "processes (agent)"
+biller_services ||--o{ payments : for
+payments ||--|{ payment_status_history : history
+payments ||--o{ biller_callbacks : receives
+payments ||--o| commissions : earns
+users ||--o{ commissions : "earned by (agent)"
+payments |o--o{ notifications : triggers
+users ||--o{ notifications : receives
+users |o--o{ audit_logs : performs
+users |o--o{ system_config : edits
+
+billers ||--o{ settlement_files : sends
+settlement_files ||--o{ settlement_lines : contains
+settlement_files ||--o{ reconciliation_discrepancies : produces
+payments |o--o{ reconciliation_discrepancies : about
+@enduml
