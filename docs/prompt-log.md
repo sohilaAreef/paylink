@@ -5,3 +5,81 @@
 | 2026-12-06 | Sohila | DevOps | Claude | "Role: DevOps engineer. Context: PayLink backend, FastAPI, PostgreSQL. Task: give me a Dockerfile, docker-compose with app and db, and a GitHub Actions workflow that builds, lints and tests. Output: file contents with an explanation of each line." | Gave a Dockerfile, a compose file with a db healthcheck and depends_on, and a CI workflow. | Accepted with fixes: the content was correct, but I had to rename DockerFile to Dockerfile and fill the empty files before `docker compose up --build` worked (GET /health returned 200). |
 | 2026-12-06 | Sohila | DevOps | Claude | "Give me the commands to create the virtual environment and run the tests." | Gave Linux commands (`source .venv/bin/activate`, `type nul`) and said the install succeeded when pip had printed no install lines. | Fixed: I am on Windows PowerShell, so `source` failed. The install had not actually happened because the requirements files were empty. I re-asked stating "Windows PowerShell, Python 3.14" and got `.venv\Scripts\Activate.ps1`. |
 | 2026-12-06 | Sohila | Testing | Claude | "Run uvicorn, pytest and ruff for the project." | Gave direct commands like `uvicorn app.main:app`. | Fixed: Windows Application Control blocked `uvicorn.exe`. I re-asked mentioning the policy and used `python -m uvicorn`, `python -m pytest` and `python -m ruff` instead. |
+| 2026-12-08 | Asmaa | Design | Claude Sonnet 5.5 | Original prompt: see [P1](#p1-original-prompt) | Generated the 6 design-pack diagrams (use case, class, state, 2 sequences, ER) as PlantUML source files | Fixed: (1) the PaymentStatus enum in the class diagram used FUNDS_HELD / SENT_TO_BILLER while the state diagram used FundsHeld / SentToBiller, so the state names were inconsistent; unified all 8 names. (2) The "pay a bill" sequence set the payment status directly in the DB instead of calling the Payment methods defined in the class diagram (markFundsHeld, complete, ...); changed it to call those methods. |
+| 2026-12-08 | Asmaa | Design | Claude Sonnet 5.5 | Improved structured prompt (role, context, task, constraints, output format): see [P2](#p2-structured-prompt) | TODO: write 2 lines after running P2 | TODO: Accepted or Fixed, with the reason (check state names, method names, multiplicities, Decimal for money, no stored balance in Wallet) |
+ 
+## P1 Original prompt
+ 
+```text
+الـDesign.
+ 
+المطلوب منك، كملفات نصية في docs/design/ بـMermaid أو PlantUML (مش صور):
+ 
+1. State diagram لدورة حياة الدفع (الجدول جاهز في الـPDF قسم 2.5)، ابدئي بيه لأنه الأسهل
+2. ER diagram لقاعدة البيانات (10 جداول على الأقل)
+3. Class diagram (لازم يبين الـavailable balance والـheld balance في الـWallet)
+4. Sequence diagram لـ"دفع فاتورة"
+5. Sequence diagram لـ"refund لدفع فاشل"
+6. Use-case diagram
+ 
+مهم: الـdiagrams لازم تكون متسقة مع بعض (نفس أسماء الـclasses والـstates)، وبتتحاسب على كده.
+ 
+إزاي: اطلبي من الـAI يولّدها ثم صححيها. راجعيها في mermaid.live قبل ما ترفعي.
+```
+ 
+(Attached: PayLink Year Work Project - Student Brief.pdf)
+ 
+## P2 Structured prompt
+ 
+```text
+# ROLE
+You are a senior software architect and UML specialist who writes
+diagram-as-code (PlantUML) for backend systems.
+ 
+# CONTEXT
+I am part of a student team building PayLink, a bill-payment and wallet
+backend (similar to Fawry). Customers pay utility bills (electricity,
+water, mobile, internet) from a digital wallet. Billers are ElectroCo,
+AquaCo, TopUpNet and NetCo.
+Modules: Accounts and Wallet, Biller Catalog, Payment Processing,
+Biller Integration, Fees and Commissions, Notifications, Fraud Checks,
+Reconciliation.
+Payment life cycle (exactly these 8 states and no other transitions):
+- Initiated -> FundsHeld (fraud checks pass and funds sufficient)
+- Initiated -> Rejected (fraud check fails or funds insufficient)
+- FundsHeld -> SentToBiller (request sent to biller)
+- SentToBiller -> Completed (biller confirms)
+- SentToBiller -> Failed (biller refuses)
+- SentToBiller -> Unknown (no answer within 10 s)
+- Unknown -> Completed (biller later confirms)
+- Unknown -> Failed (biller later refuses or reconciliation finds nothing)
+- Failed -> Refunded (hold released to the wallet)
+Completed, Rejected and Refunded are final. Unknown is never refunded
+automatically.
+The wallet has an available balance and a held balance, both computed from
+ledger entries (a balance is never stored or overwritten directly).
+ 
+# TASK
+Generate the design pack for this system, as six separate diagrams:
+1. State diagram of the payment life cycle (start with this one).
+2. ER diagram of the database (at least 10 tables).
+3. Domain class diagram (Wallet must show available and held balance).
+4. Sequence diagram: "Pay a bill".
+5. Sequence diagram: "Refund a failed payment".
+6. Use case diagram.
+ 
+# CONSTRAINTS
+- Consistency is graded: the same class names, state names, and method
+  names must appear in every diagram where they are relevant.
+- All money values use Decimal, never float.
+- Wallet has no stored balance column or field.
+- Show multiplicities on every association in the class diagram.
+- Sequence diagrams must call methods that exist in the class diagram.
+- Do not invent states or transitions beyond the list above.
+ 
+# OUTPUT FORMAT
+- PlantUML code only, one code block per diagram, each starting with
+  @startuml and ending with @enduml.
+- One file name suggestion per block (e.g. docs/design/03-payment-state.puml).
+- No explanations before or after the code.
+```
