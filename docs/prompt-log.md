@@ -5,6 +5,7 @@
 | 2026-12-06 | Sohila | DevOps | Claude | "Role: DevOps engineer. Context: PayLink backend, FastAPI, PostgreSQL. Task: give me a Dockerfile, docker-compose with app and db, and a GitHub Actions workflow that builds, lints and tests. Output: file contents with an explanation of each line." | Gave a Dockerfile, a compose file with a db healthcheck and depends_on, and a CI workflow. | Accepted with fixes: the content was correct, but I had to rename DockerFile to Dockerfile and fill the empty files before `docker compose up --build` worked (GET /health returned 200). |
 | 2026-12-06 | Sohila | DevOps | Claude | "Give me the commands to create the virtual environment and run the tests." | Gave Linux commands (`source .venv/bin/activate`, `type nul`) and said the install succeeded when pip had printed no install lines. | Fixed: I am on Windows PowerShell, so `source` failed. The install had not actually happened because the requirements files were empty. I re-asked stating "Windows PowerShell, Python 3.14" and got `.venv\Scripts\Activate.ps1`. |
 | 2026-12-06 | Sohila | Testing | Claude | "Run uvicorn, pytest and ruff for the project." | Gave direct commands like `uvicorn app.main:app`. | Fixed: Windows Application Control blocked `uvicorn.exe`. I re-asked mentioning the policy and used `python -m uvicorn`, `python -m pytest` and `python -m ruff` instead. |
+
 | 2026-12-08 | Asmaa | Design | Claude Sonnet 5.5 | Original prompt: see [P1](#p1-original-prompt) | Generated the 6 design-pack diagrams (use case, class, state, 2 sequences, ER) as PlantUML source files | Fixed: (1) the PaymentStatus enum in the class diagram used FUNDS_HELD / SENT_TO_BILLER while the state diagram used FundsHeld / SentToBiller, so the state names were inconsistent; unified all 8 names. (2) The "pay a bill" sequence set the payment status directly in the DB instead of calling the Payment methods defined in the class diagram (markFundsHeld, complete, ...); changed it to call those methods. |
 | 2026-12-08 | Asmaa | Design | Claude Sonnet 5.5 | Improved structured prompt (role, context, task, constraints, output format): see [P2](#p2-structured-prompt) | TODO: write 2 lines after running P2 | TODO: Accepted or Fixed, with the reason (check state names, method names, multiplicities, Decimal for money, no stored balance in Wallet) |
  
@@ -83,3 +84,10 @@ Generate the design pack for this system, as six separate diagrams:
 - One file name suggestion per block (e.g. docs/design/03-payment-state.puml).
 - No explanations before or after the code.
 ```
+
+
+| 2026-12-08 | Elzahraa | Requirements | ChatGPT | "Act as a software requirements analyst. Explain how to write User Stories using the Given/When/Then format for the PayLink project. Help me understand the functional requirements, review my User Stories, and correct any misunderstandings or mistakes." | Explained the User Story structure and helped write and review the acceptance criteria, ensuring that each story matched its related functional requirement. | Fixed: Discussed the suggestions with AI and refined the User Stories when their wording or understanding of a functional requirement was incorrect.
+
+
+| 2026-12-10 | Elzahraa | Requirements | ChatGPT | "I collected questions and unclear scenarios from my team about the PayLink requirements. Help me organize them into clear questions and answers, explain the proposed decisions, and check whether they match the project brief." | Organized the team's questions into a question-and-answer format and helped explain the decisions for unclear scenarios. | Fixed: One initial explanation was incorrect. Discussed the scenario with AI and refined the answer to match the project requirements.
+
