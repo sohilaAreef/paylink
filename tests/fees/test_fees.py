@@ -2,6 +2,7 @@ from datetime import date
 from decimal import Decimal as D
 
 import pytest
+
 from app.fees.calculator import FeeCalculator
 
 CONFIG = {
