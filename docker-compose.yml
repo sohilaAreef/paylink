@@ -14,7 +14,6 @@ services:
       retries: 5
 
   broker:
-<<<<<<< HEAD
     image: redis:7-alpine
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -37,7 +36,6 @@ services:
     ports:
       - "9003:9003"
 
-=======
     image: rabbitmq:3-management
     environment:
       RABBITMQ_DEFAULT_USER: paylink
@@ -51,34 +49,28 @@ services:
       timeout: 5s
       retries: 10
 
->>>>>>> origin/main
   app:
     build: .
     ports:
       - "8000:8000"
     environment:
       DATABASE_URL: postgresql://paylink:paylink_dev@db:5432/paylink
-<<<<<<< HEAD
       BROKER_URL: redis://broker:6379/0
       ELECTROCO_URL: http://mock-electroco:9001
       AQUACO_URL: http://mock-aquaco:9002
       TOPUPNET_URL: http://mock-topupnet:9003
-=======
       RABBITMQ_URL: amqp://paylink:paylink_dev@broker:5672/
->>>>>>> origin/main
     depends_on:
       db:
         condition: service_healthy
       broker:
         condition: service_healthy
-<<<<<<< HEAD
       mock-electroco:
         condition: service_started
       mock-aquaco:
         condition: service_started
       mock-topupnet:
         condition: service_started
-=======
     healthcheck:
       test:
         [
@@ -90,7 +82,6 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
->>>>>>> origin/main
 
 volumes:
   pgdata:

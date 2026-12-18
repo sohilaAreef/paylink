@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Deployment comparison
 
 | | Local (docker compose on a team laptop or self-hosted runner) | Virtual machine (e.g. one cloud VM) | Managed containers (e.g. a cloud container service with managed database) |
@@ -12,7 +11,6 @@
 
 ## Recommendation
 For this project, local deployment is enough and is what the pipeline does. For real customers' money, managed containers with a managed database are the safer choice because of backups, failover and security patching.
-=======
 # Deployment options
 
 This comparison is a planning document, not a cost quote. Prices depend on region, traffic, database sizing, and provider discounts; estimate them against the team's measured workload before deployment.
@@ -26,4 +24,3 @@ This comparison is a planning document, not a cost quote. Prices depend on regio
 ## Recommendation
 
 Use Compose for local development and the course demonstration. For a production-like deployment, compare one VM against a managed container service using a written workload estimate, recovery objectives, and operational ownership. Do not treat a local `docker compose up` as a highly available deployment.
->>>>>>> origin/main
