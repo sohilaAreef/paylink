@@ -7,7 +7,7 @@ on:
     branches: ["main"]
 
 env:
-  COVERAGE_MIN: "0"
+  COVERAGE_MIN: "70"
 
 jobs:
   build-lint-test:

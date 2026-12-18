@@ -46,7 +46,6 @@ services:
       ELECTROCO_URL: http://mock-electroco:9001
       AQUACO_URL: http://mock-aquaco:9002
       TOPUPNET_URL: http://mock-topupnet:9003
-      RABBITMQ_URL: amqp://paylink:paylink_dev@broker:5672/
     depends_on:
       db:
         condition: service_healthy
