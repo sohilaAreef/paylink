@@ -2,7 +2,7 @@
 
 PayLink is a bill-payment and wallet backend (similar to Fawry or Vodafone Cash). Customers pay utility bills from a digital wallet. This repository is the year-work project for the Software Engineering course.
 
-**Status:** Phase 1 (requirements, design and DevOps foundation). The application is currently a skeleton with a health endpoint; business modules are built in Phase 2.
+**Status:** Phase 2 work in progress. The repository currently includes the CI workflow, local app/PostgreSQL/RabbitMQ infrastructure, module interfaces, fee calculation, and CSV reconciliation logic. It is not yet a complete payment system: mock biller services, database migrations/persistence, broker consumers, coverage enforcement, and production deployment still need to be completed and integrated by the team.
 
 ## Tech stack
 
@@ -22,16 +22,26 @@ cd paylink
 docker compose up --build
 ```
 
-Then open:
+The local stack exposes:
 
-- Health check: http://localhost:8000/health (returns `{"status":"ok"}`)
-- API documentation (OpenAPI): http://localhost:8000/docs
+- App health check: http://localhost:8000/health
+- Current OpenAPI docs: http://localhost:8000/docs
+- RabbitMQ management UI: http://localhost:15672 (paylink / paylink_dev)
 
-Stop and remove the containers with:
+Stop the stack with:
 
 ```bash
 docker compose down
 ```
+
+Rollback to the last known-good local image/configuration by checking out that known-good Git revision and rebuilding the stack:
+
+```bash
+git checkout <known-good-commit>
+docker compose up --build --force-recreate
+```
+
+Do not run `docker compose down -v` unless you intend to delete the local PostgreSQL data volume.
 
 ## Run the tests locally (without Docker)
 
@@ -58,7 +68,18 @@ docker-compose.yml   Application and PostgreSQL
 
 ## CI pipeline
 
-The workflow in `.github/workflows/ci.yml` runs on every push and pull request. It installs dependencies, runs ruff (lint), runs pytest, and builds the Docker image.
+The workflow in `.github/workflows/ci.yml` runs on every push and pull request. It installs development dependencies, runs Ruff and pytest, validates the Compose configuration, and builds the application image. Coverage reporting/enforcement and deployment to a persistent local runner are not configured yet.
+
+## Reconciliation
+
+`app/reconciliation/service.py` compares settlement CSV rows (`reference,status,amount`) with payment records supplied by the caller and reports status, amount, missing-payment, and unmatched-settlement discrepancies. It is currently an in-memory module interface; database-backed payment lookup and an API endpoint are not implemented.
+
+## Phase 2 architecture notes
+
+- `docs/adr/`: proposed architecture, event communication, and data ownership decisions. The team should review and agree on these decisions.
+- `docs/architecture-quality-analysis.md`: performance, availability, and modifiability trade-offs.
+- `docs/deployment-comparison.md`: local Compose, VM, and managed-container deployment trade-offs.
+- `docs/06-er-database.puml`: planned ER model; database migrations and tables are not implemented yet.
 
 ## Team workflow
 
@@ -70,5 +91,7 @@ The workflow in `.github/workflows/ci.yml` runs on every push and pull request. 
 ## Documentation
 
 - `docs/requirements.md`: requirements pack
-- `docs/design/`: design diagrams (Mermaid / PlantUML)
+- `docs/*.puml`: design diagrams (PlantUML)
+- `docs/adr/`: architecture decision records
+- `docs/deployment-comparison.md`: deployment options comparison
 - `docs/prompt-log.md`: log of AI prompts and verdicts
