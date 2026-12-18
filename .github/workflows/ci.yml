@@ -33,6 +33,7 @@ jobs:
       - name: Test with coverage
         run: python -m pytest --cov=app --cov-report=term-missing --cov-report=xml --cov-fail-under=${{ env.COVERAGE_MIN }}
 
+<<<<<<< HEAD
       - name: Upload coverage report
         uses: actions/upload-artifact@v4
         with:
@@ -67,3 +68,10 @@ jobs:
       - name: Stop stack (hosted runner only)
         if: always()
         run: docker compose down -v
+=======
+      - name: Validate Compose configuration
+        run: docker compose config > /dev/null
+
+      - name: Build Docker image
+        run: docker build -t paylink .
+>>>>>>> origin/main
