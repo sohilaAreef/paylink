@@ -1,6 +1,7 @@
+from collections.abc import Callable
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP
-from typing import Callable, Protocol
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Protocol
 
 CENT = Decimal("0.01")
 
