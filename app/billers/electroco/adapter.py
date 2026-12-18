@@ -5,6 +5,7 @@ import httpx
 from ..base import BillerResult, BillerStatus, Inquiry
 from ..factory import register
 
+
 @register("electroco")
 class ElectroCoAdapter:
     code = "electroco"
