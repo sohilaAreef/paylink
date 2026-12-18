@@ -8,6 +8,8 @@ PayLink is a bill-payment and wallet backend (similar to Fawry or Vodafone Cash)
 
 - Python 3.12 and FastAPI
 - PostgreSQL 16
+- Redis (message broker)
+- Mock billers: ElectroCo, AquaCo, TopUpNet
 - Docker and Docker Compose
 - GitHub Actions (CI)
 - pytest and ruff
@@ -59,11 +61,12 @@ On Windows machines where Application Control blocks `.exe` files, use `python -
 
 ```
 app/                 FastAPI application
+mock_billers/        Mock ElectroCo, AquaCo and TopUpNet servers
 tests/               Automated tests
-docs/                Requirements, design, prompt log
-.github/workflows/   CI pipeline (build, lint, test, Docker image)
+docs/                Requirements, design, ADRs, prompt log
+.github/workflows/   CI pipeline
 Dockerfile           Image of the application
-docker-compose.yml   Application and PostgreSQL
+docker-compose.yml   Application, PostgreSQL, Redis and mock billers
 ```
 
 ## CI pipeline
@@ -95,3 +98,7 @@ The workflow in `.github/workflows/ci.yml` runs on every push and pull request. 
 - `docs/adr/`: architecture decision records
 - `docs/deployment-comparison.md`: deployment options comparison
 - `docs/prompt-log.md`: log of AI prompts and verdicts
+- `docs/adr/`: architecture decision records
+- `docs/quality-analysis.md`: performance, availability, modifiability
+- `docs/deployment-comparison.md`: local vs VM vs managed containers
+- `docs/module-contract.md`: module owners and interfaces
