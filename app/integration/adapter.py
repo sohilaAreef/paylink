@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 
-from app.shared.types import BillInquiry, BillerResponse, PaymentRequest
+from app.shared.types import BillerResponse, BillInquiry, PaymentRequest
 
 
 class BillerAdapter(ABC):

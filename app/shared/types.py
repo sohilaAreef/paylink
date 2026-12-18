@@ -1,8 +1,8 @@
 """Shared types used by all modules. Money is ALWAYS Decimal, never float."""
+
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
-from typing import Optional
 
 
 class PaymentStatus(str, Enum):
@@ -40,14 +40,14 @@ class PaymentRequest:
     biller_id: str
     amount: Decimal
     inputs: dict = field(default_factory=dict)  # e.g. meter_number
-    agent_id: Optional[str] = None
+    agent_id: str | None = None
 
 
 @dataclass(frozen=True)
 class BillerResponse:
     status: str  # "paid" | "refused" | "accepted" | "unknown"
-    biller_reference: Optional[str] = None
-    error_code: Optional[str] = None
+    biller_reference: str | None = None
+    error_code: str | None = None
 
 
 @dataclass(frozen=True)

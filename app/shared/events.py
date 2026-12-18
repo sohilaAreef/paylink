@@ -1,7 +1,9 @@
 """Domain events. Notifications and Reconciliation listen to these."""
+
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Callable, Protocol
+from typing import Protocol
 
 
 @dataclass(frozen=True)
