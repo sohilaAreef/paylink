@@ -8,8 +8,12 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app.fees.calculator import FeeCalculator
+from app.fees.config import FEE_CONFIG, SERVICE_DEFAULT_RULE
+
 app = FastAPI(title="PayLink", version="2.0.0")
 lock = RLock()
+calculator = FeeCalculator(FEE_CONFIG)
 
 
 class WalletCreate(BaseModel):
@@ -154,15 +158,8 @@ def fee_for(biller_id: str, amount: Decimal) -> Decimal:
     biller = billers.get(biller_id)
     if biller is None:
         raise HTTPException(404, "Biller not found")
-    service = biller["service_type"]
-    if service in {"electricity", "water"}:
-        return Decimal("2.50")
-    if service == "mobile":
-        return max(money(amount * Decimal("0.015")), Decimal("1.00"))
-    if service == "internet":
-        return Decimal("2.00") if amount <= Decimal(200) else Decimal("4.00")
-    return Decimal(0)
-
+    rule = biller_id if biller_id in FEE_CONFIG["fees"] else SERVICE_DEFAULT_RULE[biller["service_type"]]
+    return calculator.fee(rule, amount)
 
 @app.get("/health")
 def health() -> dict[str, str]:
@@ -469,6 +466,12 @@ def topupnet_callback(payload: CallbackRequest) -> dict:
     for payment in payments.values():
         if payment["reference"] == payload.payment_reference:
             if payment["status"] in {"Completed", "Failed", "Refunded"}:
+                record_audit(
+                    payment["wallet_id"],
+                    "duplicate_callback_ignored",
+                    payment["id"],
+                    f"callback '{payload.outcome}' ignored; already {payment['status']}",
+                )
                 return {"ignored": True, "payment_id": payment["id"], "status": payment["status"]}
             if payload.outcome == "success":
                 complete_payment(payment["id"])
