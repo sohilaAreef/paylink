@@ -7,11 +7,7 @@ from ..base import BillerResult, BillerStatus, Inquiry
 from ..factory import register
 
 XML_HEADERS = {"Content-Type": "application/xml"}
-
-ERROR_MESSAGES = {
-    "E101": "المبلغ أكبر من قيمة الفاتورة",
-    "E102": "رقم الحساب غير صحيح",
-}
+ERROR_MESSAGES = {"WATER-REFUSED": "المبلغ أكبر من قيمة الفاتورة"}
 DEFAULT_ERROR = "تم رفض الدفع من شركة المياه"
 
 
@@ -31,13 +27,15 @@ class AquaCoAdapter:
 
     def inquire(self, account_ref: str) -> Inquiry:
         response = self._client.post(
-            "/inquiry",
+            "/soap/inquiry",
             content=self._xml("InquiryRequest", {"AccountNumber": account_ref}),
             headers=XML_HEADERS,
         )
         response.raise_for_status()
-        root = ET.fromstring(response.text)
-        return Inquiry(account_ref, Decimal(root.findtext("AmountDue", default="0")))
+        amount = ET.fromstring(response.text).findtext("AmountDue")
+        if amount is None:
+            raise ValueError("AquaCo inquiry returned no amount")
+        return Inquiry(account_ref, Decimal(amount))
 
     def pay(self, payment_ref: str, account_ref: str, amount: Decimal) -> BillerResult:
         body = self._xml(
@@ -49,13 +47,14 @@ class AquaCoAdapter:
             },
         )
         try:
-            response = self._client.post("/payment", content=body, headers=XML_HEADERS)
-        except httpx.TimeoutException:
-            return BillerResult(BillerStatus.UNKNOWN, reason="timeout")
+            response = self._client.post(
+                "/soap/payment", content=body, headers=XML_HEADERS
+            )
+        except httpx.TransportError:
+            return BillerResult(BillerStatus.UNKNOWN, reason="no response")
         root = ET.fromstring(response.text)
-        if root.findtext("Status") == "OK":
-            return BillerResult(BillerStatus.PAID, root.findtext("TransactionId"))
-        code = root.findtext("ErrorCode", default="")
-        return BillerResult(
-            BillerStatus.REFUSED, reason=ERROR_MESSAGES.get(code, DEFAULT_ERROR)
-        )
+        if root.findtext("Status") == "paid":
+            return BillerResult(BillerStatus.PAID, root.findtext("Reference"))
+        code = root.findtext("Code", default="")
+        reason = ERROR_MESSAGES.get(code) or root.findtext("Reason") or DEFAULT_ERROR
+        return BillerResult(BillerStatus.REFUSED, reason=reason)
