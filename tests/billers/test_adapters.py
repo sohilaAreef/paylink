@@ -18,7 +18,7 @@ def timeout_handler(request):
     raise httpx.ReadTimeout("biller too slow")
 
 
-def xml_response(body: str) -> httpx.Response:
+def xml_response(body: str) -> httpx.Response: 
     return httpx.Response(200, text=body, headers={"content-type": "application/xml"})
 
 
