@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 
 
-class NotificationService(ABC):
+class NotificationService(ABC): 
     """Owner: B. Observer on PaymentCompleted / PaymentFailed. Retry 3x."""
 
     @abstractmethod
