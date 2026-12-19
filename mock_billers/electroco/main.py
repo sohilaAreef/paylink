@@ -1,4 +1,5 @@
 import os
+import time
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
@@ -30,6 +31,7 @@ def inquire(payload: Inquiry) -> dict:
 
 @app.post("/payments")
 def pay(payload: Payment) -> dict:
+    time.sleep(float(os.getenv("ELECTROCO_DELAY", "0")))
     if os.getenv("ELECTROCO_FAIL", "0") == "1":
         raise HTTPException(503, "ElectroCo temporarily unavailable")
     if payload.reference in payments:
