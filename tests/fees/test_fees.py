@@ -46,6 +46,7 @@ def test_promotion_zero_fee_inside_period():
 def test_promotion_only_for_chosen_biller():
     assert calc(date(2026, 12, 18)).fee("electroco", D(100)) == D("2.50")
 
+
 def test_promotion_boundaries_inclusive():
     assert calc(date(2026, 12, 1)).fee("topupnet", D(100)) == D("0.00")
     assert calc(date(2026, 12, 31)).fee("topupnet", D(100)) == D("0.00")
@@ -58,6 +59,7 @@ def test_commission_is_40_percent_of_fee():
 
 def test_commission_zero_when_promotion():
     assert calc(date(2026, 12, 18)).commission("topupnet", D(100)) == D("0.00")
+
 
 def test_no_float_in_results():
     assert isinstance(calc().fee("topupnet", D(100)), D)
