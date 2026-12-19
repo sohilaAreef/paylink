@@ -15,12 +15,12 @@ class TopUpNetAdapter:
         self._callback_url = callback_url
 
     def inquire(self, account_ref: str) -> Inquiry:
-        raise NotImplementedError("TopUpNet has no inquiry; the customer picks the amount")
+        raise NotImplementedError("TopUpNet has no bill inquiry")
 
     def pay(self, payment_ref: str, account_ref: str, amount: Decimal) -> BillerResult:
         try:
             response = self._client.post(
-                "/topups",
+                "/payments",
                 json={
                     "reference": payment_ref,
                     "phone_number": account_ref,
@@ -28,9 +28,9 @@ class TopUpNetAdapter:
                     "callback_url": self._callback_url,
                 },
             )
-        except httpx.TimeoutException:
-            return BillerResult(BillerStatus.UNKNOWN, reason="timeout")
+        except httpx.TransportError:
+            return BillerResult(BillerStatus.UNKNOWN, reason="no response")
         body = response.json()
         if response.status_code == 200 and body.get("status") == "accepted":
-            return BillerResult(BillerStatus.PENDING, body.get("transaction_id"))
-        return BillerResult(BillerStatus.REFUSED, reason=body.get("message", "refused"))
+            return BillerResult(BillerStatus.PENDING, body.get("biller_reference"))
+        return BillerResult(BillerStatus.REFUSED, reason="refused by TopUpNet")
