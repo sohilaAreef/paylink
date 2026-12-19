@@ -3,10 +3,10 @@ from decimal import Decimal as D
 import httpx
 import pytest
 
+from app.billers import create_adapter, register
 from app.billers.aquaco.adapter import AquaCoAdapter
 from app.billers.base import BillerStatus
 from app.billers.electroco.adapter import ElectroCoAdapter
-from app.billers.factory import create_adapter, register
 from app.billers.topupnet.adapter import TopUpNetAdapter
 
 
