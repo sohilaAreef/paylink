@@ -44,7 +44,7 @@ class RetryingNotificationService(NotificationService):
             notification.attempts += 1
             try:
                 self._senders[channel](user_id, message)
-            except Exception:
+            except Exception:  # noqa: BLE001 - any provider error must trigger a retry
                 logger.warning(
                     "%s attempt %d failed for %s",
                     channel,
