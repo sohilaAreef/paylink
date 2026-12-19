@@ -17,4 +17,3 @@ def register(code: str) -> Callable[[type], type]:
 def create_adapter(code: str, settings: dict[str, Any]) -> Any:
     """Build the adapter for `code` using its entry in settings["billers"]."""
     return _REGISTRY[code](**settings["billers"][code])
-    
