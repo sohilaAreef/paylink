@@ -2,6 +2,7 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
+
 from app.shared.events import EventBus, PaymentCompleted, PaymentFailed
 
 logger = logging.getLogger(__name__)
