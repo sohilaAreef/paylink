@@ -468,8 +468,14 @@ def refund_payment(payment_id: str) -> dict:
 def topupnet_callback(payload: CallbackRequest) -> dict:
     for payment in payments.values():
         if payment["reference"] == payload.payment_reference:
-            if payment["status"] in {"Completed", "Failed", "Refunded"}:
-                return {"ignored": True, "payment_id": payment["id"], "status": payment["status"]}
+             if payment["status"] in {"Completed", "Failed", "Refunded"}:
+                record_audit(
+                    payment["wallet_id"],
+                    "duplicate_callback_ignored",
+                    payment["id"],
+                    f"TopUpNet callback '{payload.outcome}' ignored; payment already {payment['status']}",
+                )
+              return {"ignored": True, "payment_id": payment["id"], "status": payment["status"]}
             if payload.outcome == "success":
                 complete_payment(payment["id"])
             else:
