@@ -1,9 +1,13 @@
+from decimal import Decimal
+
 import pytest
 
 from app.notifications.service import (
     NotificationService,
     RetryingNotificationService,
 )
+from app.shared.events import PaymentCompleted, PaymentFailed
+
 
 
 class FlakySender:
@@ -57,24 +61,46 @@ def test_unknown_channel_is_rejected():
         make_service().send("u1", "fax", "hello")
 
 
+def completed(wallet_id="w1"):
+    return PaymentCompleted("P1", wallet_id, Decimal("350.00"), Decimal("2.50"))
+
+
 def test_completed_event_sends_sms_and_push():
     service = make_service()
-    service.on_completed({"user_id": "u1", "reference": "R1"})
+    service.on_completed(completed())
     assert {n.channel for n in service.store} == {"sms", "push"}
     assert all(n.status == "SENT" for n in service.store)
+    assert all(n.user_id == "w1" for n in service.store)
 
 
 def test_failed_event_message_contains_reason():
     service = make_service()
-    service.on_failed({"user_id": "u1", "reason": "المبلغ أكبر من قيمة الفاتورة"})
+    service.on_failed(PaymentFailed("P1", "w1", "المبلغ أكبر من قيمة الفاتورة"))
     assert all("المبلغ أكبر" in n.message for n in service.store)
 
 
 def test_sms_provider_down_payment_flow_not_broken():
     """Hard case 5: SMS down, nothing raises and push is still sent."""
     service = make_service(sms=FlakySender(failures=99))
-    service.on_completed({"user_id": "u1", "reference": "R1"})
+    service.on_completed(completed())
     by_channel = {n.channel: n for n in service.store}
     assert by_channel["sms"].status == "UNDELIVERED"
     assert by_channel["sms"].attempts == 3
     assert by_channel["push"].status == "SENT"
+
+
+def test_subscribes_to_payment_events():
+    class FakeBus:
+        def __init__(self):
+            self.subscriptions = []
+
+        def publish(self, event):
+            pass
+
+        def subscribe(self, event_type, handler):
+            self.subscriptions.append(event_type)
+
+    bus = FakeBus()
+    make_service().subscribe_to(bus)
+    assert set(bus.subscriptions) == {PaymentCompleted, PaymentFailed}
+    
