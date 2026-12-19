@@ -2,6 +2,7 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
+from app.shared.events import EventBus, PaymentCompleted, PaymentFailed
 
 logger = logging.getLogger(__name__)
 
@@ -57,12 +58,16 @@ class RetryingNotificationService(NotificationService):
         notification.status = "UNDELIVERED"
         return False
 
-    def on_completed(self, payload: dict) -> None:
-        message = f"تم دفع فاتورتك بنجاح. المرجع {payload['reference']}"
-        for channel in ("sms", "push"):
-            self.send(payload["user_id"], channel, message)
+    def subscribe_to(self, bus: EventBus) -> None:
+        bus.subscribe(PaymentCompleted, self.on_completed)
+        bus.subscribe(PaymentFailed, self.on_failed)
 
-    def on_failed(self, payload: dict) -> None:
-        message = f"فشل الدفع: {payload['reason']}. تم تحرير المبلغ."
+    def on_completed(self, event: PaymentCompleted) -> None:
+        message = f"تم دفع فاتورتك بنجاح. رقم العملية {event.payment_id}"
         for channel in ("sms", "push"):
-            self.send(payload["user_id"], channel, message)
+            self.send(event.wallet_id, channel, message)
+
+    def on_failed(self, event: PaymentFailed) -> None:
+        message = f"فشل الدفع: {event.reason}. تم تحرير المبلغ."
+        for channel in ("sms", "push"):
+            self.send(event.wallet_id, channel, message)
