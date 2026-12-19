@@ -27,7 +27,7 @@ def xml_response(body: str) -> httpx.Response:
 
 @pytest.fixture
 def electroco():
-    return ElectroCoAdapter(base_url="http://test")
+    return ElectroCoAdapter(base_url="http://test", api_secret="test-secret")
 
 
 def test_electroco_inquiry_converts_piasters_to_egp(electroco, monkeypatch):
@@ -65,6 +65,20 @@ def test_electroco_timeout_becomes_unknown(electroco, monkeypatch):
     monkeypatch.setattr(electroco, "_client", mock_client(timeout_handler))
     result = electroco.pay("P1", "12345", D("350.00"))
     assert result.status == BillerStatus.UNKNOWN
+
+
+def test_electroco_request_is_signed_and_uses_piasters(electroco, monkeypatch):
+    seen = {}
+
+    def handler(request):
+        seen["signature"] = request.headers.get("X-Signature")
+        seen["body"] = request.read().decode()
+        return httpx.Response(200, json={"status": "paid", "biller_reference": "EC-1"})
+
+    monkeypatch.setattr(electroco, "_client", mock_client(handler))
+    electroco.pay("P1", "12345", D("350.50"))
+    assert seen["signature"]
+    assert '"amount_piasters":35050' in seen["body"]
 
 
 # ---------------- AquaCo ----------------
@@ -200,7 +214,7 @@ def test_topupnet_has_no_inquiry(topupnet):
 def test_factory_builds_registered_adapters_from_config():
     settings = {
         "billers": {
-            "electroco": {"base_url": "http://e"},
+            "electroco": {"base_url": "http://e", "api_secret": "s"},
             "aquaco": {"base_url": "http://a"},
             "topupnet": {"base_url": "http://t", "callback_url": "http://cb"},
         }
