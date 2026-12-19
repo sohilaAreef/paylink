@@ -222,33 +222,3 @@ def test_new_biller_needs_only_registration_and_config():
 
     adapter = create_adapter("fakeco", {"billers": {"fakeco": {"base_url": "http://f"}}})
     assert isinstance(adapter, FakeCoAdapter)
-
-
-# ---------------- Factory ----------------
-
-
-def test_factory_builds_registered_adapters_from_config():
-    settings = {
-        "billers": {
-            "electroco": {"base_url": "http://e"},
-            "aquaco": {"base_url": "http://a"},
-            "topupnet": {"base_url": "http://t", "callback_url": "http://cb"},
-        }
-    }
-    assert isinstance(create_adapter("electroco", settings), ElectroCoAdapter)
-    assert isinstance(create_adapter("aquaco", settings), AquaCoAdapter)
-    assert isinstance(create_adapter("topupnet", settings), TopUpNetAdapter)
-
-
-def test_new_biller_needs_only_registration_and_config():
-    """Hard case 8: a new biller is one new class plus config, nothing else."""
-
-    @register("fakeco")
-    class FakeCoAdapter:
-        code = "fakeco"
-
-        def __init__(self, base_url: str):
-            self.base_url = base_url
-
-    adapter = create_adapter("fakeco", {"billers": {"fakeco": {"base_url": "http://f"}}})
-    assert isinstance(adapter, FakeCoAdapter)
