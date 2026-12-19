@@ -46,6 +46,7 @@ services:
       ELECTROCO_URL: http://mock-electroco:9001
       AQUACO_URL: http://mock-aquaco:9002
       TOPUPNET_URL: http://mock-topupnet:9003
+      ELECTROCO_SECRET: dev-secret
     depends_on:
       db:
         condition: service_healthy
