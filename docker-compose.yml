@@ -13,15 +13,61 @@ services:
       timeout: 5s
       retries: 5
 
+  broker:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mock-electroco:
+    build: ./mock_billers/electroco
+    ports:
+      - "9001:9001"
+
+  mock-aquaco:
+    build: ./mock_billers/aquaco
+    ports:
+      - "9002:9002"
+
+  mock-topupnet:
+    build: ./mock_billers/topupnet
+    ports:
+      - "9003:9003"
+
   app:
     build: .
     ports:
       - "8000:8000"
     environment:
       DATABASE_URL: postgresql://paylink:paylink_dev@db:5432/paylink
+      BROKER_URL: redis://broker:6379/0
+      ELECTROCO_URL: http://mock-electroco:9001
+      AQUACO_URL: http://mock-aquaco:9002
+      TOPUPNET_URL: http://mock-topupnet:9003
     depends_on:
       db:
         condition: service_healthy
+      broker:
+        condition: service_healthy
+      mock-electroco:
+        condition: service_started
+      mock-aquaco:
+        condition: service_started
+      mock-topupnet:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
 volumes:
   pgdata:
