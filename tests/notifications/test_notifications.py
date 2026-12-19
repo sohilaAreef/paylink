@@ -9,7 +9,6 @@ from app.notifications.service import (
 from app.shared.events import PaymentCompleted, PaymentFailed
 
 
-
 class FlakySender:
     """Fails the first `failures` calls, then succeeds."""
 
