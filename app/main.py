@@ -1,5 +1,5 @@
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import RLock
 from typing import Literal
@@ -8,9 +8,24 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app.fraud.chain import (
+    FraudChain,
+    FraudDataProvider,
+    BlockedAccountRule,
+    AmountLimitRule,
+    DailyLimitRule,
+    VelocityRule,
+)
+from app.shared.types import PaymentRequest, PaymentStatus
+from app.payment.state_machine import get_state
+from app.payment.stub_biller import StubBillerFactory
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
 app = FastAPI(title="PayLink", version="2.0.0")
 lock = RLock()
-
+biller_factory = StubBillerFactory()
+biller_executor = ThreadPoolExecutor(max_workers=10)
+BILLER_TIMEOUT_SECONDS = 12
 
 class WalletCreate(BaseModel):
     owner_id: str
@@ -81,7 +96,7 @@ audit: list[dict] = []
 reconciliation_reports: list[dict] = []
 blocked_accounts: set[str] = set()
 payment_times: dict[str, list[datetime]] = defaultdict(list)
-
+blocked_until: dict[str, datetime] = {}
 billers.update(
     {
         "electroco": {
@@ -115,10 +130,59 @@ billers.update(
 def now() -> datetime:
     return datetime.now(UTC)
 
-
 def money(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.01"))
 
+def is_account_blocked(wallet_id: str) -> bool:
+    if wallet_id not in blocked_accounts:
+        return False
+
+    expiry = blocked_until.get(wallet_id)
+
+    # Manual support blocks do not expire automatically
+    if expiry is None:
+        return True
+
+    if now() >= expiry:
+        blocked_accounts.discard(wallet_id)
+        blocked_until.pop(wallet_id, None)
+        return False
+
+    return True
+
+
+def apply_velocity_block(wallet_id: str) -> None:
+    blocked_accounts.add(wallet_id)
+    blocked_until[wallet_id] = now() + timedelta(minutes=10)
+
+def build_fraud_chain() -> FraudChain:
+    provider = FraudDataProvider(
+        is_blocked=is_account_blocked,
+        get_verification=lambda wallet_id: wallets[wallet_id]["verification"],
+        get_daily_total=lambda wallet_id: sum(
+            (
+                payment["amount"]
+                for payment in payments.values()
+                if payment["wallet_id"] == wallet_id
+                and payment.get("created_at")
+                and payment["created_at"].date() == now().date()
+                and payment["status"] not in {"Rejected", "Failed"}
+            ),
+            Decimal("0.00"),
+        ),
+        get_recent_payments=lambda wallet_id: payment_times[wallet_id],
+        block_account=apply_velocity_block,
+    )
+
+    return FraudChain([
+        BlockedAccountRule(provider),
+        AmountLimitRule(),
+        DailyLimitRule(provider),
+        VelocityRule(provider, now),
+    ])
+
+
+fraud_chain = build_fraud_chain()
 
 def wallet_balances(wallet_id: str) -> tuple[Decimal, Decimal]:
     available = Decimal(0)
@@ -149,6 +213,20 @@ def record_audit(actor: str, action: str, target: str, reason: str) -> None:
         }
     )
 
+def transition_payment(payment_id: str, new_status: PaymentStatus) -> dict:
+    payment = payments.get(payment_id)
+
+    if payment is None:
+        raise ValueError("Payment not found")
+
+    current_status = PaymentStatus(payment["status"])
+    current_state = get_state(current_status)
+
+    current_state.transition_to(new_status)
+
+    payment["status"] = new_status.value
+
+    return payment
 
 def fee_for(biller_id: str, amount: Decimal) -> Decimal:
     biller = billers.get(biller_id)
@@ -339,14 +417,14 @@ def create_payment(request: Request, payload: PaymentCreate) -> dict:
         raise HTTPException(404, "Wallet not found")
     if payload.biller_id not in billers or not billers[payload.biller_id]["active"]:
         raise HTTPException(404, "Biller not found or disabled")
-    if payload.wallet_id in blocked_accounts:
+    if is_account_blocked(payload.wallet_id):
         raise HTTPException(403, "Account is blocked")
 
     now_time = now()
     recent = [t for t in payment_times[payload.wallet_id] if (now_time - t).total_seconds() <= 60]
-    if len(recent) > 5:
-        blocked_accounts.add(payload.wallet_id)
-        raise HTTPException(403, "Velocity limit exceeded; account blocked for 10 minutes")
+    if len(recent) >= 5:
+       apply_velocity_block(payload.wallet_id)
+       raise HTTPException(403, "Velocity limit exceeded; account blocked for 10 minutes")
     recent.append(now_time)
     payment_times[payload.wallet_id] = recent
 
@@ -362,16 +440,6 @@ def create_payment(request: Request, payload: PaymentCreate) -> dict:
         }
     else:
         payment_id = str(uuid4())
-        with lock:
-            ledger[payload.wallet_id].append(
-                {"movement": "hold", "amount": total, "reason": payment_id}
-            )
-        result = {
-            "payment_id": payment_id,
-            "status": "FundsHeld",
-            "message": "Funds held",
-            "held": held + total,
-        }
         payments[payment_id] = {
             "id": payment_id,
             "wallet_id": payload.wallet_id,
@@ -380,8 +448,70 @@ def create_payment(request: Request, payload: PaymentCreate) -> dict:
             "fee": fee,
             "total": total,
             "reference": payload.reference,
-            "status": "FundsHeld",
+            "agent_id": payload.agent_id,
+            "created_at": now_time,
+            "status": PaymentStatus.INITIATED.value,
         }
+        with lock:
+            ledger[payload.wallet_id].append(
+                {"movement": "hold", "amount": total, "reason": payment_id}
+            )
+            transition_payment(
+            payment_id,
+            PaymentStatus.FUNDS_HELD)
+        result = {
+            "payment_id": payment_id,
+            "status": "FundsHeld",
+            "message": "Funds held",
+            "held": held + total,
+        }
+        try:
+            with lock:
+                transition_payment(
+                    payment_id,
+                    PaymentStatus.SENT_TO_BILLER,
+                )
+
+            biller_request = PaymentRequest(
+                idempotency_key=key or payment_id,
+                wallet_id=payload.wallet_id,
+                biller_id=payload.biller_id,
+                amount=payload.amount,
+                inputs={"reference": payload.reference},
+                agent_id=payload.agent_id,
+            )
+
+            adapter = biller_factory.get(payload.biller_id)
+
+            response = biller_executor.submit(
+                adapter.pay,
+                biller_request,
+            ).result(timeout=BILLER_TIMEOUT_SECONDS)
+
+            if response.status == "paid":
+                complete_payment(payment_id)
+                result["status"] = "Completed"
+                result["message"] = "Payment completed"
+
+            elif response.status == "refused":
+                fail_payment(payment_id)
+                result["status"] = "Failed"
+                result["message"] = "Biller refused payment"
+
+            else:
+                result["status"] = "SentToBiller"
+                result["message"] = "Waiting for biller confirmation"
+
+        except TimeoutError:
+            unknown_payment(payment_id)
+            result["status"] = "Unknown"
+            result["message"] = "Biller response timed out"
+
+        except Exception:
+            fail_payment(payment_id)
+            result["status"] = "Failed"
+            result["message"] = "Payment failed"
+
     if key:
         idempotency[key] = result
     record_audit(payload.wallet_id, "payment_created", result["payment_id"], result["message"])
@@ -410,6 +540,9 @@ def complete_payment(payment_id: str) -> dict:
     if payment["status"] not in {"FundsHeld", "SentToBiller", "Unknown"}:
         raise HTTPException(409, "Invalid payment transition")
     with lock:
+        if payment["status"] == "FundsHeld":
+           transition_payment(payment_id, PaymentStatus.SENT_TO_BILLER)
+        transition_payment(payment_id, PaymentStatus.COMPLETED)
         ledger[payment["wallet_id"]].append(
             {"movement": "capture", "amount": payment["total"], "reason": payment_id}
         )
@@ -426,9 +559,12 @@ def fail_payment(payment_id: str) -> dict:
     if payment["status"] not in {"FundsHeld", "SentToBiller", "Unknown"}:
         raise HTTPException(409, "Invalid payment transition")
     with lock:
+        if payment["status"] == "FundsHeld":
+         transition_payment(payment_id, PaymentStatus.SENT_TO_BILLER)
         ledger[payment["wallet_id"]].append(
             {"movement": "release", "amount": payment["total"], "reason": payment_id}
         )
+        transition_payment(payment_id, PaymentStatus.FAILED)
         payment["status"] = "Failed"
     record_audit(payment["wallet_id"], "payment_failed", payment_id, "biller refused")
     return payment
@@ -441,6 +577,7 @@ def unknown_payment(payment_id: str) -> dict:
         raise HTTPException(404, "Payment not found")
     if payment["status"] != "SentToBiller":
         raise HTTPException(409, "Invalid payment transition")
+    transition_payment(payment_id, PaymentStatus.UNKNOWN)
     payment["status"] = "Unknown"
     record_audit(payment["wallet_id"], "payment_unknown", payment_id, "biller timeout")
     return payment
@@ -474,9 +611,12 @@ def topupnet_callback(payload: CallbackRequest) -> dict:
                 complete_payment(payment["id"])
             else:
                 with lock:
+                    if payment["status"] == "FundsHeld":
+                       transition_payment(payment["id"], PaymentStatus.SENT_TO_BILLER)
                     ledger[payment["wallet_id"]].append(
                         {"movement": "release", "amount": payment["total"], "reason": payment["id"]}
                     )
+                    transition_payment(payment["id"], PaymentStatus.FAILED)
                     payment["status"] = "Failed"
                 record_audit(payment["wallet_id"], "payment_failed", payment["id"], "TopUpNet refused")
             return {"ignored": False, "payment_id": payment["id"], "status": payment["status"]}
@@ -493,7 +633,7 @@ def fraud_check(wallet_id: str, amount: Decimal) -> dict:
         return {"allowed": False, "reason": "Daily payment limit exceeded"}
     if amount < Decimal(5) or amount > Decimal(10000):
         return {"allowed": False, "reason": "Single payment limit exceeded"}
-    if wallet_id in blocked_accounts:
+    if is_account_blocked(wallet_id):
         return {"allowed": False, "reason": "Account blocked"}
     return {"allowed": True, "reason": "Checks passed"}
 
@@ -512,6 +652,7 @@ def unblock_account(wallet_id: str) -> dict:
     if wallet_id not in wallets:
         raise HTTPException(404, "Wallet not found")
     blocked_accounts.discard(wallet_id)
+    blocked_until.pop(wallet_id, None)
     record_audit("support", "account_unblocked", wallet_id, "support action")
     return {"wallet_id": wallet_id, "blocked": False}
 

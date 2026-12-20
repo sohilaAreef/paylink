@@ -3,7 +3,8 @@ from decimal import Decimal
 from fastapi.testclient import TestClient
 
 from app.main import app, payments
-
+from app.main import app, payments, biller_factory
+from concurrent.futures import ThreadPoolExecutor
 client = TestClient(app)
 
 
@@ -55,7 +56,7 @@ def test_two_concurrent_requests_never_exceed_available_balance():
         json={**request, "reference": "EC-CONCURRENT-2"},
     )
     assert {first.json()["status"], second.json()["status"]} == {
-        "FundsHeld",
+        "SentToBiller",
         "Rejected",
     }
     current = client.get(f"/api/wallets/{wallet['id']}").json()
@@ -148,3 +149,170 @@ def test_block_and_unblock_account():
     assert blocked.json()["blocked"] is True
     unblocked = client.post(f"/api/accounts/{wallet['id']}/unblock")
     assert unblocked.json()["blocked"] is False
+
+def test_biller_timeout_keeps_funds_held():
+    wallet = new_wallet("500")
+
+    biller_factory.configure(
+        "electroco",
+        outcome="paid",
+        delay_seconds=13,
+    )
+
+    response = client.post(
+        "/api/payments",
+        json={
+            "wallet_id": wallet["id"],
+            "biller_id": "electroco",
+            "amount": "100",
+            "reference": "EC-TIMEOUT",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "Unknown"
+
+    wallet_after = client.get(
+        f"/api/wallets/{wallet['id']}"
+    ).json()
+
+    assert Decimal(wallet_after["held"]) > 0
+    assert Decimal(wallet_after["available"]) < Decimal("500")
+
+def test_biller_refusal_releases_held_funds():
+    wallet = new_wallet("500")
+
+    biller_factory.configure(
+        "electroco",
+        outcome="refused",
+        delay_seconds=0,
+    )
+
+    response = client.post(
+        "/api/payments",
+        json={
+            "wallet_id": wallet["id"],
+            "biller_id": "electroco",
+            "amount": "100",
+            "reference": "EC-REFUSED",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "Failed"
+
+    wallet_after = client.get(
+        f"/api/wallets/{wallet['id']}"
+    ).json()
+
+    assert Decimal(wallet_after["available"]) == Decimal("500")
+    assert Decimal(wallet_after["held"]) == Decimal("0")
+
+def test_biller_success_captures_held_funds():
+    wallet = new_wallet("500")
+
+    biller_factory.configure(
+        "electroco",
+        outcome="paid",
+        delay_seconds=0,
+    )
+
+    response = client.post(
+        "/api/payments",
+        json={
+            "wallet_id": wallet["id"],
+            "biller_id": "electroco",
+            "amount": "100",
+            "reference": "EC-SUCCESS",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "Completed"
+
+    wallet_after = client.get(
+        f"/api/wallets/{wallet['id']}"
+    ).json()
+
+    assert Decimal(wallet_after["held"]) == Decimal("0")
+    assert Decimal(wallet_after["available"]) == Decimal("500") - Decimal(
+        str(payments[response.json()["payment_id"]]["total"])
+    )
+
+def test_duplicate_payment_does_not_capture_twice():
+    wallet = new_wallet("500")
+
+    biller_factory.configure(
+        "electroco",
+        outcome="paid",
+        delay_seconds=0,
+    )
+
+    request_data = {
+        "wallet_id": wallet["id"],
+        "biller_id": "electroco",
+        "amount": "100",
+        "reference": "EC-IDEMPOTENT-SUCCESS",
+    }
+
+    headers = {"Idempotency-Key": "duplicate-success-1"}
+
+    first = client.post(
+        "/api/payments",
+        json=request_data,
+        headers=headers,
+    )
+
+    second = client.post(
+        "/api/payments",
+        json=request_data,
+        headers=headers,
+    )
+
+    assert first.json() == second.json()
+    assert first.json()["status"] == "Completed"
+
+    wallet_after = client.get(
+        f"/api/wallets/{wallet['id']}"
+    ).json()
+
+    assert Decimal(wallet_after["held"]) == Decimal("0")
+    assert Decimal(wallet_after["available"]) == Decimal("500") - Decimal(
+        str(payments[first.json()["payment_id"]]["total"])
+    )
+
+def test_concurrent_payment_requests_only_one_succeeds():
+    wallet = new_wallet("352.50")
+
+    biller_factory.configure(
+        "electroco",
+        outcome="accepted",
+        delay_seconds=1,
+    )
+
+    def make_payment(reference):
+        return client.post(
+            "/api/payments",
+            json={
+                "wallet_id": wallet["id"],
+                "biller_id": "electroco",
+                "amount": "350",
+                "reference": reference,
+            },
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(make_payment, "EC-RACE-1")
+        second = executor.submit(make_payment, "EC-RACE-2")
+
+        responses = [first.result(), second.result()]
+
+    statuses = {response.json()["status"] for response in responses}
+
+    assert statuses == {"SentToBiller", "Rejected"}
+
+    wallet_after = client.get(
+        f"/api/wallets/{wallet['id']}"
+    ).json()
+
+    assert Decimal(wallet_after["available"]) >= 0
