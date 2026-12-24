@@ -1,6 +1,9 @@
+import json
+import time
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, FastAPI
 from pydantic import BaseModel
 
 app = FastAPI(title="TopUpNet Mock")
@@ -19,8 +22,18 @@ def health() -> dict:
     return {"status": "ok", "biller": "topupnet"}
 
 
+def send_callback(url: str, reference: str) -> None:
+    time.sleep(2)
+    body = json.dumps({"payment_reference": reference, "outcome": "success"}).encode()
+    request = Request(url, data=body, headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=5):
+        pass
+
+
 @app.post("/payments")
-def pay(payload: Payment) -> dict:
+def pay(payload: Payment, background: BackgroundTasks) -> dict:
+    if payload.callback_url:
+        background.add_task(send_callback, payload.callback_url, payload.reference)
     callbacks.setdefault(payload.reference, [])
     return {
         "reference": payload.reference,
