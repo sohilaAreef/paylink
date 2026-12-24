@@ -1,5 +1,8 @@
+import logging
+import os
 from collections import defaultdict
-from datetime import UTC, datetime
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import RLock
 from typing import Literal
@@ -8,33 +11,36 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app.billers import create_adapter
+from app.billers.base import BillerResult, BillerStatus
 from app.fees.calculator import FeeCalculator
 from app.fees.config import FEE_CONFIG, SERVICE_DEFAULT_RULE
+from app.notifications.service import RetryingNotificationService
+from app.reconciliation.service import ReconciliationService
+from app.shared.events import InProcessEventBus, PaymentCompleted, PaymentFailed
 
 app = FastAPI(title="PayLink", version="2.0.0")
 lock = RLock()
 calculator = FeeCalculator(FEE_CONFIG)
+logger = logging.getLogger(__name__)
+
+SINGLE_MIN, SINGLE_MAX = Decimal(5), Decimal(10000)
+DAILY_LIMITS = {"basic": Decimal(5000), "verified": Decimal(30000)}
+VELOCITY_MAX = 5
+VELOCITY_WINDOW = timedelta(seconds=60)
+BLOCK_DURATION = timedelta(minutes=10)
+OPEN_STATUSES = {"FundsHeld", "SentToBiller", "Unknown"}
 
 
 class WalletCreate(BaseModel):
     owner_id: str
     verification: Literal["basic", "verified"] = "basic"
-    available: Decimal = Decimal(0)
+    available: Decimal = Field(default=Decimal(0), ge=0, decimal_places=2)
 
 
 class TopUp(BaseModel):
-    amount: Decimal = Field(gt=0)
+    amount: Decimal = Field(gt=0, decimal_places=2)
     source: str = "card"
-
-
-class HoldRequest(BaseModel):
-    amount: Decimal = Field(gt=0)
-    payment_id: str
-
-
-class MoneyRequest(BaseModel):
-    amount: Decimal = Field(gt=0)
-    reason: str
 
 
 class BillerCreate(BaseModel):
@@ -54,7 +60,7 @@ class InquiryRequest(BaseModel):
 class PaymentCreate(BaseModel):
     wallet_id: str
     biller_id: str
-    amount: Decimal = Field(gt=0)
+    amount: Decimal = Field(gt=0, decimal_places=2)
     reference: str
     agent_id: str | None = None
 
@@ -83,7 +89,8 @@ idempotency: dict[str, dict] = {}
 notifications: dict[str, dict] = {}
 audit: list[dict] = []
 reconciliation_reports: list[dict] = []
-blocked_accounts: set[str] = set()
+blocked_accounts: set[str] = set()  # blocked by support, until unblocked
+velocity_blocks: dict[str, datetime] = {}  # temporary block: wallet -> end time
 payment_times: dict[str, list[datetime]] = defaultdict(list)
 
 billers.update(
@@ -116,6 +123,44 @@ billers.update(
 )
 
 
+def build_adapters() -> dict:
+    """Create an adapter for every biller whose URL is set (docker compose sets them).
+
+    Without URLs a payment stays in FundsHeld and is finished by hand or by callback.
+    """
+    settings: dict = {"billers": {}}
+    if url := os.getenv("ELECTROCO_URL"):
+        settings["billers"]["electroco"] = {
+            "base_url": url,
+            "api_secret": os.environ["ELECTROCO_SECRET"],
+        }
+    if url := os.getenv("AQUACO_URL"):
+        settings["billers"]["aquaco"] = {"base_url": url}
+    if url := os.getenv("TOPUPNET_URL"):
+        settings["billers"]["topupnet"] = {
+            "base_url": url,
+            "callback_url": os.getenv(
+                "TOPUPNET_CALLBACK_URL", "http://app:8000/api/callbacks/topupnet"
+            ),
+        }
+    return {code: create_adapter(code, settings) for code in settings["billers"]}
+
+
+def simulated_sender(channel: str):
+    def send(user_id: str, message: str) -> None:
+        logger.info("simulated %s to %s: %s", channel, user_id, message)
+
+    return send
+
+
+adapters = build_adapters()
+bus = InProcessEventBus()
+notifier = RetryingNotificationService(
+    {channel: simulated_sender(channel) for channel in ("sms", "email", "push")}
+)
+notifier.subscribe_to(bus)
+
+
 def now() -> datetime:
     return datetime.now(UTC)
 
@@ -128,12 +173,12 @@ def wallet_balances(wallet_id: str) -> tuple[Decimal, Decimal]:
     available = Decimal(0)
     held = Decimal(0)
     for entry in ledger[wallet_id]:
-        if entry["movement"] in {"topup", "refund"}:
+        if entry["movement"] in {"topup", "commission"}:
             available += entry["amount"]
         elif entry["movement"] == "release":
             available += entry["amount"]
             held -= entry["amount"]
-        elif entry["movement"] in {"hold"}:
+        elif entry["movement"] == "hold":
             available -= entry["amount"]
             held += entry["amount"]
         elif entry["movement"] == "capture":
@@ -154,12 +199,102 @@ def record_audit(actor: str, action: str, target: str, reason: str) -> None:
     )
 
 
-def fee_for(biller_id: str, amount: Decimal) -> Decimal:
+def fee_rule(biller_id: str) -> str:
     biller = billers.get(biller_id)
     if biller is None:
         raise HTTPException(404, "Biller not found")
-    rule = biller_id if biller_id in FEE_CONFIG["fees"] else SERVICE_DEFAULT_RULE[biller["service_type"]]
-    return calculator.fee(rule, amount)
+    if biller_id in FEE_CONFIG["fees"]:
+        return biller_id
+    return SERVICE_DEFAULT_RULE[biller["service_type"]]
+
+
+def fee_for(biller_id: str, amount: Decimal) -> Decimal:
+    return calculator.fee(fee_rule(biller_id), amount)
+
+
+def require_wallet(wallet_id: str) -> dict:
+    if wallet_id not in wallets:
+        raise HTTPException(404, "Wallet not found")
+    return wallets[wallet_id]
+
+
+def add_movement(wallet_id: str, movement: str, amount: Decimal, reason: str) -> None:
+    """The only way money moves. Every movement is also audited (NFR-05)."""
+    ledger[wallet_id].append({"movement": movement, "amount": money(amount), "reason": reason})
+    record_audit("system", f"money_{movement}", wallet_id, reason)
+
+
+def is_blocked(wallet_id: str) -> bool:
+    if wallet_id in blocked_accounts:
+        return True
+    until = velocity_blocks.get(wallet_id)
+    return until is not None and now() < until
+
+
+def limit_error(wallet_id: str, biller_id: str, amount: Decimal) -> str | None:
+    biller = billers[biller_id]
+    if amount < max(SINGLE_MIN, biller["min_amount"]) or amount > min(SINGLE_MAX, biller["max_amount"]):
+        return "Single payment limit exceeded"
+    today = now().date()
+    spent = sum(
+        (
+            p["amount"]
+            for p in payments.values()
+            if p["wallet_id"] == wallet_id
+            and p["created_at"].date() == today
+            and p["status"] not in {"Failed", "Refunded"}
+        ),
+        Decimal(0),
+    )
+    if spent + amount > DAILY_LIMITS[wallets[wallet_id]["verification"]]:
+        return "Daily payment limit exceeded"
+    return None
+
+
+def finish_payment(payment: dict, success: bool, reason: str) -> bool:
+    """Capture or release the hold exactly once. Returns False if already closed."""
+    with lock:
+        if payment["status"] not in OPEN_STATUSES:
+            return False
+        wallet_id, payment_id = payment["wallet_id"], payment["id"]
+        if success:
+            add_movement(wallet_id, "capture", payment["total"], payment_id)
+            payment["status"] = "Completed"
+            if payment["agent_id"] and payment["commission"] > 0:
+                add_movement(payment["agent_id"], "commission", payment["commission"], payment_id)
+        else:
+            add_movement(wallet_id, "release", payment["total"], payment_id)
+            payment["status"] = "Failed"
+        action = "payment_completed" if success else "payment_failed"
+        record_audit(wallet_id, action, payment_id, reason)
+    if success:
+        bus.publish(PaymentCompleted(payment_id, wallet_id, payment["amount"], payment["fee"]))
+    else:
+        bus.publish(PaymentFailed(payment_id, wallet_id, reason))
+    return True
+
+
+def send_to_biller(payment: dict) -> None:
+    """Call the biller outside the lock, so a slow biller does not stop other payments."""
+    adapter = adapters.get(payment["biller_id"])
+    if adapter is None:
+        return
+    with lock:
+        payment["status"] = "SentToBiller"
+    try:
+        result = adapter.pay(payment["id"], payment["reference"], payment["amount"])
+    except Exception:
+        logger.exception("unexpected answer from %s", payment["biller_id"])
+        result = BillerResult(BillerStatus.UNKNOWN, reason="unreadable response")
+    if result.status == BillerStatus.PAID:
+        finish_payment(payment, True, "biller confirmed")
+    elif result.status == BillerStatus.REFUSED:
+        finish_payment(payment, False, result.reason or "biller refused")
+    elif result.status == BillerStatus.UNKNOWN:
+        with lock:
+            if payment["status"] == "SentToBiller":
+                payment["status"] = "Unknown"
+                record_audit(payment["wallet_id"], "payment_unknown", payment["id"], "biller timeout")
 
 @app.get("/health")
 def health() -> dict[str, str]:
@@ -172,9 +307,7 @@ def create_wallet(payload: WalletCreate) -> dict:
     with lock:
         wallets[wallet_id] = {"id": wallet_id, "owner_id": payload.owner_id, "verification": payload.verification}
         if payload.available:
-            ledger[wallet_id].append(
-                {"movement": "topup", "amount": money(payload.available), "reason": "initial balance"}
-            )
+            add_movement(wallet_id, "topup", payload.available, "initial balance")
         record_audit(payload.owner_id, "wallet_created", wallet_id, "registration")
     available, held = wallet_balances(wallet_id)
     return {"id": wallet_id, "available": available, "held": held}
@@ -197,65 +330,15 @@ def get_ledger(wallet_id: str) -> list[dict]:
 
 @app.post("/api/wallets/{wallet_id}/topup")
 def topup_wallet(wallet_id: str, payload: TopUp) -> dict:
-    if wallet_id not in wallets:
-        raise HTTPException(404, "Wallet not found")
+    require_wallet(wallet_id)
     with lock:
-        ledger[wallet_id].append(
-            {"movement": "topup", "amount": money(payload.amount), "reason": payload.source}
-        )
+        add_movement(wallet_id, "topup", payload.amount, payload.source)
         record_audit(wallet_id, "wallet_topup", wallet_id, payload.source)
     return get_wallet(wallet_id)
 
 
-@app.post("/api/wallets/{wallet_id}/hold")
-def hold_wallet(wallet_id: str, payload: HoldRequest) -> dict:
-    if wallet_id not in wallets:
-        raise HTTPException(404, "Wallet not found")
-    available, _ = wallet_balances(wallet_id)
-    if payload.amount > available:
-        raise HTTPException(409, "Insufficient available funds")
-    with lock:
-        ledger[wallet_id].append(
-            {"movement": "hold", "amount": money(payload.amount), "reason": payload.payment_id}
-        )
-        record_audit(wallet_id, "funds_held", wallet_id, payload.payment_id)
-    return get_wallet(wallet_id)
-
-
-@app.post("/api/wallets/{wallet_id}/release")
-def release_wallet(wallet_id: str, payload: MoneyRequest) -> dict:
-    if wallet_id not in wallets:
-        raise HTTPException(404, "Wallet not found")
-    with lock:
-        ledger[wallet_id].append(
-            {"movement": "release", "amount": money(payload.amount), "reason": payload.reason}
-        )
-        record_audit(wallet_id, "funds_released", wallet_id, payload.reason)
-    return get_wallet(wallet_id)
-
-
-@app.post("/api/wallets/{wallet_id}/capture")
-def capture_wallet(wallet_id: str, payload: MoneyRequest) -> dict:
-    if wallet_id not in wallets:
-        raise HTTPException(404, "Wallet not found")
-    with lock:
-        ledger[wallet_id].append(
-            {"movement": "capture", "amount": money(payload.amount), "reason": payload.reason}
-        )
-        record_audit(wallet_id, "funds_captured", wallet_id, payload.reason)
-    return get_wallet(wallet_id)
-
-
-@app.post("/api/wallets/{wallet_id}/refund")
-def refund_wallet(wallet_id: str, payload: MoneyRequest) -> dict:
-    if wallet_id not in wallets:
-        raise HTTPException(404, "Wallet not found")
-    with lock:
-        ledger[wallet_id].append(
-            {"movement": "refund", "amount": money(payload.amount), "reason": payload.reason}
-        )
-        record_audit(wallet_id, "refund", wallet_id, payload.reason)
-    return get_wallet(wallet_id)
+# hold / capture / release / refund have no public endpoints on purpose:
+# money moves only through the payment life cycle.
 
 
 @app.get("/api/billers")
@@ -267,6 +350,8 @@ def list_billers() -> list[dict]:
 def create_biller(payload: BillerCreate) -> dict:
     if payload.id in billers:
         raise HTTPException(409, "Biller already exists")
+    if payload.min_amount > payload.max_amount:
+        raise HTTPException(422, "min_amount must not exceed max_amount")
     record = payload.model_dump()
     billers[payload.id] = record
     record_audit("admin", "biller_created", payload.id, "admin action")
@@ -282,11 +367,15 @@ def get_biller(biller_id: str) -> dict:
 
 @app.put("/api/billers/{biller_id}")
 def update_biller(biller_id: str, payload: BillerCreate) -> dict:
-    if b_id := biller_id:
-        billers[b_id] = payload.model_dump()
-        record_audit("admin", "biller_updated", b_id, "admin action")
-        return billers[b_id]
-    raise HTTPException(404, "Biller not found")
+    if biller_id not in billers:
+        raise HTTPException(404, "Biller not found")
+    if payload.id != biller_id:
+        raise HTTPException(422, "Biller id cannot be changed")
+    if payload.min_amount > payload.max_amount:
+        raise HTTPException(422, "min_amount must not exceed max_amount")
+    billers[biller_id] = payload.model_dump()
+    record_audit("admin", "biller_updated", biller_id, "admin action")
+    return billers[biller_id]
 
 
 @app.post("/api/billers/{biller_id}/disable")
@@ -305,7 +394,13 @@ def create_inquiry(payload: InquiryRequest) -> dict:
     biller = billers.get(payload.biller_id)
     if not biller or not biller["active"]:
         raise HTTPException(404, "Biller not found or disabled")
-    if biller["service_type"] == "mobile":
+    adapter = adapters.get(payload.biller_id)
+    if adapter is not None and biller["service_type"] != "mobile":
+        try:
+            amount = adapter.inquire(payload.reference).amount
+        except Exception as error:
+            raise HTTPException(502, "Biller inquiry failed") from error
+    elif biller["service_type"] == "mobile":
         amount = Decimal(100)
     elif biller["service_type"] == "internet":
         amount = Decimal(250)
@@ -323,6 +418,8 @@ def create_inquiry(payload: InquiryRequest) -> dict:
 
 @app.post("/api/fees/calculate")
 def calculate_fee(biller_id: str, amount: Decimal) -> dict:
+    if amount <= 0:
+        raise HTTPException(422, "Amount must be positive")
     fee = fee_for(biller_id, amount)
     return {"biller_id": biller_id, "amount": money(amount), "fee": fee, "total": money(amount + fee)}
 
@@ -330,58 +427,77 @@ def calculate_fee(biller_id: str, amount: Decimal) -> dict:
 @app.post("/api/payments")
 def create_payment(request: Request, payload: PaymentCreate) -> dict:
     key = request.headers.get("Idempotency-Key")
-    if key and key in idempotency:
-        return idempotency[key]
-    if payload.wallet_id not in wallets:
-        raise HTTPException(404, "Wallet not found")
-    if payload.biller_id not in billers or not billers[payload.biller_id]["active"]:
-        raise HTTPException(404, "Biller not found or disabled")
-    if payload.wallet_id in blocked_accounts:
-        raise HTTPException(403, "Account is blocked")
+    # The key belongs to one wallet, and the whole check-and-hold is atomic.
+    scoped_key = f"{payload.wallet_id}:{key}" if key else None
+    fingerprint = payload.model_dump()
+    payment = None
+    with lock:
+        if scoped_key and scoped_key in idempotency:
+            saved = idempotency[scoped_key]
+            if saved["request"] != fingerprint:
+                raise HTTPException(409, "Idempotency-Key already used for a different payment")
+            return saved["result"]
+        require_wallet(payload.wallet_id)
+        if payload.biller_id not in billers or not billers[payload.biller_id]["active"]:
+            raise HTTPException(404, "Biller not found or disabled")
+        if payload.agent_id and (
+            payload.agent_id not in wallets or payload.agent_id == payload.wallet_id
+        ):
+            raise HTTPException(422, "agent_id must be another existing wallet")
+        if is_blocked(payload.wallet_id):
+            raise HTTPException(403, "Account is blocked")
 
-    now_time = now()
-    recent = [t for t in payment_times[payload.wallet_id] if (now_time - t).total_seconds() <= 60]
-    if len(recent) > 5:
-        blocked_accounts.add(payload.wallet_id)
-        raise HTTPException(403, "Velocity limit exceeded; account blocked for 10 minutes")
-    recent.append(now_time)
-    payment_times[payload.wallet_id] = recent
+        now_time = now()
+        recent = [t for t in payment_times[payload.wallet_id] if now_time - t <= VELOCITY_WINDOW]
+        if len(recent) >= VELOCITY_MAX:
+            velocity_blocks[payload.wallet_id] = now_time + BLOCK_DURATION
+            payment_times[payload.wallet_id] = []
+            record_audit("system", "account_blocked", payload.wallet_id, "velocity limit")
+            raise HTTPException(403, "Velocity limit exceeded; account blocked for 10 minutes")
+        payment_times[payload.wallet_id] = [*recent, now_time]
 
-    available, held = wallet_balances(payload.wallet_id)
-    fee = fee_for(payload.biller_id, payload.amount)
-    total = money(payload.amount + fee)
-    if total > available:
-        result = {
-            "payment_id": str(uuid4()),
-            "status": "Rejected",
-            "message": "Insufficient funds",
-            "held": held,
-        }
-    else:
+        available, held = wallet_balances(payload.wallet_id)
+        fee = fee_for(payload.biller_id, payload.amount)
+        total = money(payload.amount + fee)
         payment_id = str(uuid4())
-        with lock:
-            ledger[payload.wallet_id].append(
-                {"movement": "hold", "amount": total, "reason": payment_id}
-            )
-        result = {
-            "payment_id": payment_id,
-            "status": "FundsHeld",
-            "message": "Funds held",
-            "held": held + total,
-        }
-        payments[payment_id] = {
-            "id": payment_id,
-            "wallet_id": payload.wallet_id,
-            "biller_id": payload.biller_id,
-            "amount": payload.amount,
-            "fee": fee,
-            "total": total,
-            "reference": payload.reference,
-            "status": "FundsHeld",
-        }
-    if key:
-        idempotency[key] = result
-    record_audit(payload.wallet_id, "payment_created", result["payment_id"], result["message"])
+        error = limit_error(payload.wallet_id, payload.biller_id, payload.amount)
+        if error is None and total > available:
+            error = "Insufficient funds"
+        if error:
+            result = {"payment_id": payment_id, "status": "Rejected", "message": error, "held": held}
+        else:
+            add_movement(payload.wallet_id, "hold", total, payment_id)
+            payment = {
+                "id": payment_id,
+                "wallet_id": payload.wallet_id,
+                "biller_id": payload.biller_id,
+                "amount": payload.amount,
+                "fee": fee,
+                "total": total,
+                "commission": calculator.commission(fee_rule(payload.biller_id), payload.amount),
+                "agent_id": payload.agent_id,
+                "reference": payload.reference,
+                "status": "FundsHeld",
+                "created_at": now_time,
+            }
+            payments[payment_id] = payment
+            result = {
+                "payment_id": payment_id,
+                "status": "FundsHeld",
+                "message": "Funds held",
+                "held": held + total,
+            }
+        if scoped_key:
+            idempotency[scoped_key] = {"request": fingerprint, "result": result}
+        record_audit(payload.wallet_id, "payment_created", payment_id, result["message"])
+
+    if payment is not None:
+        send_to_biller(payment)
+        if payment["status"] != "FundsHeld":
+            with lock:
+                result["status"] = payment["status"]
+                result["message"] = f"Payment {payment['status']}"
+                result["held"] = wallet_balances(payload.wallet_id)[1]
     return result
 
 
@@ -399,104 +515,82 @@ def get_payment(payment_id: str) -> dict:
 
 @app.post("/api/payments/{payment_id}/complete")
 def complete_payment(payment_id: str) -> dict:
-    payment = payments.get(payment_id)
-    if not payment:
-        raise HTTPException(404, "Payment not found")
+    payment = get_payment(payment_id)
     if payment["status"] == "Completed":
         return payment
-    if payment["status"] not in {"FundsHeld", "SentToBiller", "Unknown"}:
+    if not finish_payment(payment, True, "biller confirmed"):
         raise HTTPException(409, "Invalid payment transition")
-    with lock:
-        ledger[payment["wallet_id"]].append(
-            {"movement": "capture", "amount": payment["total"], "reason": payment_id}
-        )
-        payment["status"] = "Completed"
-    record_audit(payment["wallet_id"], "payment_completed", payment_id, "biller confirmed")
     return payment
 
 
 @app.post("/api/payments/{payment_id}/fail")
 def fail_payment(payment_id: str) -> dict:
-    payment = payments.get(payment_id)
-    if not payment:
-        raise HTTPException(404, "Payment not found")
-    if payment["status"] not in {"FundsHeld", "SentToBiller", "Unknown"}:
+    payment = get_payment(payment_id)
+    if not finish_payment(payment, False, "biller refused"):
         raise HTTPException(409, "Invalid payment transition")
-    with lock:
-        ledger[payment["wallet_id"]].append(
-            {"movement": "release", "amount": payment["total"], "reason": payment_id}
-        )
-        payment["status"] = "Failed"
-    record_audit(payment["wallet_id"], "payment_failed", payment_id, "biller refused")
     return payment
 
 
 @app.post("/api/payments/{payment_id}/unknown")
 def unknown_payment(payment_id: str) -> dict:
-    payment = payments.get(payment_id)
-    if not payment:
-        raise HTTPException(404, "Payment not found")
-    if payment["status"] != "SentToBiller":
-        raise HTTPException(409, "Invalid payment transition")
-    payment["status"] = "Unknown"
-    record_audit(payment["wallet_id"], "payment_unknown", payment_id, "biller timeout")
+    payment = get_payment(payment_id)
+    with lock:
+        if payment["status"] != "SentToBiller":
+            raise HTTPException(409, "Invalid payment transition")
+        payment["status"] = "Unknown"
+        record_audit(payment["wallet_id"], "payment_unknown", payment_id, "biller timeout")
     return payment
 
 
 @app.post("/api/payments/{payment_id}/refund")
 def refund_payment(payment_id: str) -> dict:
-    payment = payments.get(payment_id)
-    if not payment:
-        raise HTTPException(404, "Payment not found")
-    if payment["status"] not in {"Failed", "Refunded"}:
-        raise HTTPException(409, "Only failed or already-refunded payments can be refunded")
-    if payment["status"] == "Refunded":
-        return payment
-    refund_wallet(
-        payment["wallet_id"],
-        MoneyRequest(amount=payment["total"], reason=f"refund:{payment_id}"),
-    )
-    payment["status"] = "Refunded"
-    record_audit(payment["wallet_id"], "payment_refunded", payment_id, "refund completed")
+    """Failed -> Refunded. The money already went back when the hold was released."""
+    payment = get_payment(payment_id)
+    with lock:
+        if payment["status"] == "Refunded":
+            return payment
+        if payment["status"] != "Failed":
+            raise HTTPException(409, "Only failed or already-refunded payments can be refunded")
+        payment["status"] = "Refunded"
+        record_audit(payment["wallet_id"], "payment_refunded", payment_id, "hold already released")
     return payment
 
 
 @app.post("/api/callbacks/topupnet")
 def topupnet_callback(payload: CallbackRequest) -> dict:
-    for payment in payments.values():
-        if payment["reference"] == payload.payment_reference:
-            if payment["status"] in {"Completed", "Failed", "Refunded"}:
-                record_audit(
-                    payment["wallet_id"],
-                    "duplicate_callback_ignored",
-                    payment["id"],
-                    f"callback '{payload.outcome}' ignored; already {payment['status']}",
-                )
-                return {"ignored": True, "payment_id": payment["id"], "status": payment["status"]}
-            if payload.outcome == "success":
-                complete_payment(payment["id"])
-            else:
-                with lock:
-                    ledger[payment["wallet_id"]].append(
-                        {"movement": "release", "amount": payment["total"], "reason": payment["id"]}
-                    )
-                    payment["status"] = "Failed"
-                record_audit(payment["wallet_id"], "payment_failed", payment["id"], "TopUpNet refused")
-            return {"ignored": False, "payment_id": payment["id"], "status": payment["status"]}
-    raise HTTPException(404, "Payment reference not found")
+    ref = payload.payment_reference
+    matches = [
+        p
+        for p in payments.values()
+        if p["biller_id"] == "topupnet" and ref in (p["id"], p["reference"])
+    ]
+    if not matches:
+        raise HTTPException(404, "Payment reference not found")
+    open_matches = [p for p in matches if p["status"] in OPEN_STATUSES]
+    if len(open_matches) > 1:
+        raise HTTPException(409, "Ambiguous reference; send the payment id")
+    payment = open_matches[0] if open_matches else matches[-1]
+    success = payload.outcome == "success"
+    reason = "TopUpNet confirmed" if success else "TopUpNet refused"
+    applied = finish_payment(payment, success, reason)
+    if not applied:
+        record_audit(
+            payment["wallet_id"],
+            "duplicate_callback_ignored",
+            payment["id"],
+            f"callback '{payload.outcome}' ignored; already {payment['status']}",
+        )
+    return {"ignored": not applied, "payment_id": payment["id"], "status": payment["status"]}
 
 
 @app.post("/api/fraud/check")
 def fraud_check(wallet_id: str, amount: Decimal) -> dict:
-    if wallet_id not in wallets:
-        raise HTTPException(404, "Wallet not found")
-    wallet = wallets[wallet_id]
-    daily_limit = Decimal(30000) if wallet["verification"] == "verified" else Decimal(5000)
-    if amount > daily_limit:
+    wallet = require_wallet(wallet_id)
+    if amount > DAILY_LIMITS[wallet["verification"]]:
         return {"allowed": False, "reason": "Daily payment limit exceeded"}
-    if amount < Decimal(5) or amount > Decimal(10000):
+    if amount < SINGLE_MIN or amount > SINGLE_MAX:
         return {"allowed": False, "reason": "Single payment limit exceeded"}
-    if wallet_id in blocked_accounts:
+    if is_blocked(wallet_id):
         return {"allowed": False, "reason": "Account blocked"}
     return {"allowed": True, "reason": "Checks passed"}
 
@@ -515,43 +609,47 @@ def unblock_account(wallet_id: str) -> dict:
     if wallet_id not in wallets:
         raise HTTPException(404, "Wallet not found")
     blocked_accounts.discard(wallet_id)
+    velocity_blocks.pop(wallet_id, None)
+    payment_times.pop(wallet_id, None)
     record_audit("support", "account_unblocked", wallet_id, "support action")
     return {"wallet_id": wallet_id, "blocked": False}
 
 
 @app.post("/api/notifications")
 def send_notification(payload: NotificationRequest) -> dict:
+    require_wallet(payload.wallet_id)
     notification_id = str(uuid4())
+    delivered = notifier.send(payload.wallet_id, payload.channel, payload.message)
     notifications[notification_id] = {
         "id": notification_id,
         "wallet_id": payload.wallet_id,
         "channel": payload.channel,
         "message": payload.message,
-        "status": "sent",
-        "attempts": 1,
+        "status": "sent" if delivered else "undelivered",
+        "attempts": notifier.store[-1].attempts,
     }
     return notifications[notification_id]
 
 
 @app.get("/api/notifications")
 def list_notifications() -> list[dict]:
-    return list(notifications.values())
+    """Everything sent, including the automatic payment messages."""
+    return [asdict(item) for item in notifier.store]
 
 
 @app.post("/api/reconciliation")
 def reconcile(payload: ReconciliationRequest) -> dict:
+    # Billers receive the payment id as their reference, so match on it.
+    # (A meter or phone number repeats across payments.)
     local = [
-        {
-            "reference": payment["reference"],
-            "status": payment["status"],
-            "amount": str(payment["amount"]),
-        }
-        for payment in payments.values()
-        if payment["biller_id"] == payload.biller_id
+        {"reference": p["id"], "status": p["status"], "amount": str(p["amount"])}
+        for p in payments.values()
+        if p["biller_id"] == payload.biller_id
     ]
-    from app.reconciliation.service import ReconciliationService
-
-    report = ReconciliationService().reconcile(payload.biller_id, payload.settlement_csv, local)
+    try:
+        report = ReconciliationService().reconcile(payload.biller_id, payload.settlement_csv, local)
+    except (ValueError, ArithmeticError) as error:
+        raise HTTPException(400, f"Invalid settlement file: {error}") from error
     reconciliation_reports.append(
         {"id": str(uuid4()), "biller_id": payload.biller_id, "discrepancies": report}
     )
